@@ -1,0 +1,28 @@
+[package]
+name = "adaptcdt-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "UV-space adaptive CDT displacement remesher core (PyO3 extension for Blender)"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "adaptcdt_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Python bridge. abi3 => one wheel works for any CPython >= 3.11 (Blender 5.x ships 3.11+).
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+numpy = "0.30"          # rust-numpy; version must match pyo3 minor
+spade = "2.15"
+earcutr = "0.5"
+glam = "0.34"
+rayon = "1.12"
+# image's "exr" feature pulls in the `exr` crate (32-bit float EXR loading).
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "exr"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"        # keep unwind so PyO3 turns panics into Python exceptions

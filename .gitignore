@@ -1,0 +1,9 @@
+target/
+*.pyd
+*.so
+*.whl
+__pycache__/
+.venv/
+.blender_site/
+dist/
+bl_*.txt

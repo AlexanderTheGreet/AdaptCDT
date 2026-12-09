@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "adaptcdt"
+version = "0.3.0"
+name = "AdaptCDT"
+tagline = "Adaptive CDT displacement remesher with native LOD"
+maintainer = "AlexanderTheGreet"
+type = "add-on"
+website = "https://github.com/AlexanderTheGreet/AdaptCDT"
+tags = ["Mesh", "Geometry Nodes", "Render"]
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 AlexanderTheGreet"]
+
+# The compiled engine (abi3 wheel, any CPython >= 3.11). Build one wheel per platform with
+# `maturin build --release` and list them all here (manylinux / macosx / win_amd64 ...).
+wheels = [
+  "./wheels/adaptcdt_core-0.1.0-cp311-abi3-win_amd64.whl",
+]
+platforms = ["windows-x64"]
