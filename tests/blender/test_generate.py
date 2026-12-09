@@ -1,11 +1,14 @@
 """Headless Blender integration test: blender --factory-startup -b --python tests/blender/test_generate.py"""
-import sys, traceback, faulthandler, functools, builtins
+import sys, os, traceback, faulthandler, functools, builtins, tempfile
+from pathlib import Path
 faulthandler.dump_traceback_later(60, exit=True)
 print = functools.partial(builtins.print, flush=True)
 import numpy as np
 import bpy
-sys.path.insert(0, r"e:\AdaptCDT_BLENDER\.blender_site")
-sys.path.insert(0, r"e:\AdaptCDT_BLENDER")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+if os.environ.get("ADAPTCDT_TEST_SITE"):
+    sys.path.insert(0, os.environ["ADAPTCDT_TEST_SITE"])
+_tmp = tempfile.TemporaryDirectory(prefix="adaptcdt_legacy_")
 import addon
 addon.register()
 from addon import generate, gn, mesh_io
@@ -23,7 +26,7 @@ def groove_image():
     h = np.where(np.abs(x - 0.5) < 0.04, 0.0, 1.0).astype(np.float32)
     img = bpy.data.images.new("groove", n, n, alpha=False, float_buffer=True, is_data=True)
     rgba = np.ones((n, n, 4), np.float32); rgba[..., :3] = h[..., None]
-    img.colorspace_settings.name = "Non-Color"; img.pixels.foreach_set(rgba.ravel()); img.filepath_raw = r"e:\AdaptCDT_BLENDER\.blender_site\groove.exr"; img.file_format = "OPEN_EXR"; img.save(); img.reload()
+    img.colorspace_settings.name = "Non-Color"; img.pixels.foreach_set(rgba.ravel()); img.filepath_raw = str(Path(_tmp.name) / "groove.exr"); img.file_format = "OPEN_EXR"; img.save(); img.reload()
     chk = np.empty(n*n*4, np.float32); img.pixels.foreach_get(chk); print("IMG readback max", chk.max())
     return img
 
@@ -46,6 +49,7 @@ def setup_cam(loc, rot):
 
 try:
     sc = bpy.context.scene
+    sc.adaptcdt.remesh_engine = "CDT"
     sc.render.resolution_x, sc.render.resolution_y = 1920, 1080
     img = groove_image()
     plane = make_plane("Wall", (0, 0, 0))
@@ -127,6 +131,10 @@ try:
 except Exception:
     traceback.print_exc(); failed = True
 print("RESULT", "FAILED" if failed else "ALL PASSED")
+faulthandler.cancel_dump_traceback_later()
+if failed:
+    raise RuntimeError("legacy Blender integration test failed")
+_tmp.cleanup()
 
 
 
