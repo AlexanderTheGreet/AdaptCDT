@@ -7,6 +7,7 @@ pub mod image_analysis;
 pub mod mask;
 pub mod params;
 pub mod pipeline;
+pub mod qem_tile;
 pub mod topology;
 
 use numpy::{PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray};
