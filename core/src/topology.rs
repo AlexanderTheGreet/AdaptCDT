@@ -340,6 +340,190 @@ fn split_1d(e: &EdgeInfo, img: &Gray, h: f64, len: f64, min_len: f64, cap: usize
     ts.dedup();
     ts
 }
+// ─────────────────────────── planar UV regions ───────────────────────────
+
+/// Conservative tolerances in the mesh's input coordinate space.
+/// The angular test alone is not sufficient: flattening a slightly bent patch
+/// to a single affine UV plane could move the original surface.
+const REGION_POS_EPS: f64 = 1e-5;
+const REGION_UV_EPS: f64 = 1e-6;
+const REGION_JACOBIAN_REL_EPS: f64 = 1e-4;
+const REGION_ANGLE_DEG: f64 = 1.0;
+
+/// One affine UV -> original 3D plane mapping, using a local origin so large
+/// positive and negative UV tile offsets do not require a large intercept.
+#[derive(Clone, Copy, Debug)]
+pub struct UvProjection {
+    pub uv_origin: DVec2,
+    pub pos_origin: DVec3,
+    pub du: DVec3,
+    pub dv: DVec3,
+}
+
+impl UvProjection {
+    pub fn from_tri(tri: &Tri) -> Option<Self> {
+        if tri.degenerate {
+            return None;
+        }
+        let a = tri.uv[1] - tri.uv[0];
+        let b = tri.uv[2] - tri.uv[0];
+        let det = a.perp_dot(b);
+        if !det.is_finite() || det.abs() < UV_AREA_EPS {
+            return None;
+        }
+        let x = tri.p[1] - tri.p[0];
+        let y = tri.p[2] - tri.p[0];
+        let du = (x * b.y - y * a.y) / det;
+        let dv = (y * a.x - x * b.x) / det;
+        if !du.is_finite() || !dv.is_finite() {
+            return None;
+        }
+        Some(Self { uv_origin: tri.uv[0], pos_origin: tri.p[0], du, dv })
+    }
+
+    pub fn map(&self, uv: DVec2) -> DVec3 {
+        let q = uv - self.uv_origin;
+        self.pos_origin + self.du * q.x + self.dv * q.y
+    }
+
+    fn agrees(&self, other: &Self, tri: &Tri) -> bool {
+        // Matching endpoints alone does not establish an affine chart:
+        // two faces can have different UV stretching perpendicular to their edge.
+        let same_derivative = |a: DVec3, b: DVec3| {
+            (a - b).length() <= REGION_JACOBIAN_REL_EPS * a.length().max(b.length()).max(1e-8)
+        };
+        same_derivative(self.du, other.du)
+            && same_derivative(self.dv, other.dv)
+            && (0..3).all(|k| (self.map(tri.uv[k]) - tri.p[k]).length() <= REGION_POS_EPS)
+    }
+}
+
+/// A directed source triangle side on the boundary of a region. The direction
+/// follows source winding; the canonical edge ID/direction permit later seam
+/// synchronization. Inner (hole) boundaries have the opposite winding to
+/// outer boundaries in a consistently oriented chart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSide {
+    pub triangle: usize,
+    pub side: usize,
+    pub edge: usize,
+    pub forward: bool,
+}
+
+/// A connected, same-material planar chart. Original triangle indices are
+/// retained for provenance; only region boundary sides constrain remeshing.
+/// A degenerate triangle is a singleton with no projection.
+#[derive(Clone, Debug)]
+pub struct PlanarRegion {
+    pub triangles: Vec<usize>,
+    pub boundary: Vec<RegionSide>,
+    pub mat: u16,
+    pub normal: DVec3,
+    pub projection: Option<UvProjection>,
+}
+
+/// Merge triangles through compatible, exactly two-sided canonical 3D edges.
+///
+/// UV overlap alone never establishes adjacency. A shared edge must agree in
+/// both actual 3D position and UV (not modulo one), with opposite winding,
+/// the same material, compatible normals and the same affine UV->3D map.
+/// Every candidate is also compared against the seed chart, preventing
+/// cumulative normal/position drift through a long chain of faces.
+///
+/// Boundary sides are left as directed half-edges rather than polygons: this
+/// retains inner rings, material seams and original canonical edge identities
+/// for the next clipping stage. No source geometry is modified.
+pub fn merge_coplanar_regions(tris: &[Tri], edges: &EdgeMap) -> Vec<PlanarRegion> {
+    let projections: Vec<_> = tris.iter().map(UvProjection::from_tri).collect();
+    let mut uses = vec![Vec::<RegionSide>::new(); edges.edges.len()];
+    for (ti, sides) in edges.tri_edges.iter().enumerate() {
+        for (k, &(edge, forward)) in sides.iter().enumerate() {
+            uses[edge].push(RegionSide { triangle: ti, side: k, edge, forward });
+        }
+    }
+
+    let cos_limit = REGION_ANGLE_DEG.to_radians().cos();
+    let compatible = |i: usize, j: usize| {
+        let (a, b) = (&tris[i], &tris[j]);
+        if a.mat != b.mat || a.face_n.dot(b.face_n) <= cos_limit {
+            return false;
+        }
+        match (projections[i], projections[j]) {
+            (Some(pa), Some(pb)) => pa.agrees(&pb, b) && pb.agrees(&pa, a),
+            _ => false,
+        }
+    };
+
+    let mut graph = vec![Vec::<usize>::new(); tris.len()];
+    // An edge is removable only if it independently passed every join test.
+    let mut removable = vec![false; edges.edges.len()];
+    for (ei, incidents) in uses.iter().enumerate() {
+        let [a, b] = incidents.as_slice() else { continue; };
+        let e = &edges.edges[ei];
+        if e.count != 2 || e.force_lock || e.lock || a.triangle == b.triangle
+            || a.forward == b.forward || !compatible(a.triangle, b.triangle) {
+            continue;
+        }
+        let (ta, tb) = (&tris[a.triangle], &tris[b.triangle]);
+        let (a0, a1) = (a.side, (a.side + 1) % 3);
+        let (b0, b1) = (b.side, (b.side + 1) % 3);
+        // The edge map quantizes positions. Verify the actual endpoints so a
+        // quantization collision cannot join a pair of separated surfaces.
+        let endpoints_agree = (ta.p[a0] - tb.p[b1]).length() <= REGION_POS_EPS
+            && (ta.p[a1] - tb.p[b0]).length() <= REGION_POS_EPS
+            && (ta.uv[a0] - tb.uv[b1]).length() <= REGION_UV_EPS
+            && (ta.uv[a1] - tb.uv[b0]).length() <= REGION_UV_EPS;
+        if !endpoints_agree {
+            continue;
+        }
+        graph[a.triangle].push(b.triangle);
+        graph[b.triangle].push(a.triangle);
+        removable[ei] = true;
+    }
+
+    let mut region_of = vec![usize::MAX; tris.len()];
+    let mut regions = Vec::new();
+    for seed in 0..tris.len() {
+        if region_of[seed] != usize::MAX {
+            continue;
+        }
+        let id = regions.len();
+        let mut members = vec![seed];
+        region_of[seed] = id;
+        let mut cursor = 0;
+        while cursor < members.len() {
+            let ti = members[cursor];
+            cursor += 1;
+            for &next in &graph[ti] {
+                if region_of[next] == usize::MAX && compatible(seed, next) {
+                    region_of[next] = id;
+                    members.push(next);
+                }
+            }
+        }
+        members.sort_unstable();
+        regions.push(PlanarRegion {
+            triangles: members,
+            boundary: Vec::new(),
+            mat: tris[seed].mat,
+            normal: tris[seed].face_n,
+            projection: projections[seed],
+        });
+    }
+
+    for (ti, sides) in edges.tri_edges.iter().enumerate() {
+        let id = region_of[ti];
+        for (side, &(edge, forward)) in sides.iter().enumerate() {
+            let internal = removable[edge]
+                && uses[edge].iter().all(|u| region_of[u.triangle] == id);
+            if !internal {
+                regions[id].boundary.push(RegionSide { triangle: ti, side, edge, forward });
+            }
+        }
+    }
+    regions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
