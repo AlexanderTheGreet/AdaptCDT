@@ -8,7 +8,7 @@ from . import generate
 class ADAPTCDT_OT_generate(Operator):
     bl_idname = "adaptcdt.generate"
     bl_label = "Generate Adaptive LODs"
-    bl_description = "Run the adaptive CDT remesher on the selected objects and set up the Geometry Nodes LOD switch"
+    bl_description = "Run the selected remesher on the selected objects and set up the Geometry Nodes LOD switch"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -76,6 +76,7 @@ class ADAPTCDT_PT_panel(Panel):
         col.prop(st, "min_fade_floor")
         col = layout.column(align=True)
         col.label(text="Engine")
+        col.prop(st, "remesh_engine")
         col.prop(st, "min_edge_len_m")
         col.prop(st, "corner_angle_deg")
         col.prop(st, "mask_falloff_m")

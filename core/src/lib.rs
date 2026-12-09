@@ -9,6 +9,7 @@ pub mod mask;
 pub mod params;
 pub mod pipeline;
 pub mod qem_tile;
+pub mod qem_pipeline;
 pub mod seam_sync;
 pub mod tile_clip;
 pub mod topology;
@@ -105,6 +106,16 @@ fn process_mesh<'py>(
     s.set_item("edges_locked", out.stats.edges_locked)?;
     s.set_item("edge_points", out.stats.edge_points)?;
     s.set_item("fallback_unrefined", out.stats.fallback_unrefined)?;
+    s.set_item("engine", out.stats.engine)?;
+    s.set_item("qem_regions", out.stats.qem_regions)?;
+    s.set_item("qem_tiles_built", out.stats.qem_tiles_built)?;
+    s.set_item("qem_grid", out.stats.qem_grid)?;
+    s.set_item("qem_tile_triangles", out.stats.qem_tile_triangles)?;
+    s.set_item("qem_stamps", out.stats.qem_stamps)?;
+    s.set_item("qem_boundary_triangles", out.stats.qem_boundary_triangles)?;
+    s.set_item("qem_shared_edges", out.stats.qem_shared_edges)?;
+    s.set_item("qem_inserted_boundary_samples", out.stats.qem_inserted_boundary_samples)?;
+    s.set_item("qem_epsilon_m", out.stats.qem_epsilon_m)?;
     d.set_item("stats", s)?;
     Ok(d)
 }

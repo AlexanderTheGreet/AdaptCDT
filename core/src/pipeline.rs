@@ -11,6 +11,16 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    pub engine: &'static str,
+    pub qem_regions: usize,
+    pub qem_tiles_built: usize,
+    pub qem_grid: usize,
+    pub qem_tile_triangles: usize,
+    pub qem_stamps: usize,
+    pub qem_boundary_triangles: usize,
+    pub qem_shared_edges: usize,
+    pub qem_inserted_boundary_samples: usize,
+    pub qem_epsilon_m: f64,
     pub tris_in: usize,
     pub tris_out: usize,
     pub verts_out: usize,
@@ -73,6 +83,10 @@ pub fn weld(
 
 pub fn process_mesh(inp: &MeshInput, params: &Params) -> Result<MeshOutput, String> {
     inp.validate()?;
+    if params.use_qem {
+        return crate::qem_pipeline::process_qem(inp, params)
+            .map_err(|e| format!("QEM: {e}"));
+    }
     let height = inp.disp_height_m as f64;
     let raw = Gray::new(inp.disp_w, inp.disp_h, inp.disp_map.to_vec());
     let have_map = inp.disp_w > 0 && inp.disp_h > 0 && height > 0.0;
@@ -172,6 +186,8 @@ fn run(
         edges_locked: em.edges.iter().filter(|e| e.lock).count(),
         edge_points,
         fallback_unrefined: false,
+        engine: "greedy_cdt",
+        ..Stats::default()
     };
     Ok(MeshOutput { positions, loop_verts, loop_uvs, poly_mat_ids, disp_mask, residual_normal_map: None, stats })
 }

@@ -18,6 +18,10 @@ pub struct Params {
     /// Weld key. false (default): quantised position only, which keeps UV seams watertight
     /// because UVs live on loops. true: position + UV (literal spec §3.6).
     pub weld_include_uv: bool,
+    /// Explicit opt-in; the legacy CDT entry point remains the default.
+    pub use_qem: bool,
+    /// 0 = automatic grid; positive values override the grid for reproducible tests.
+    pub qem_grid: u32,
 }
 
 impl Default for Params {
@@ -32,6 +36,8 @@ impl Default for Params {
             compute_residual_normal: false,
             normal_strength: 2.0,
             weld_include_uv: false,
+            use_qem: false,
+            qem_grid: 0,
         }
     }
 }
@@ -43,7 +49,7 @@ impl Params {
         min_edge_len_m=0.002, corner_angle_deg=45.0, mask_falloff_m=0.02,
         max_verts_per_face=4096, max_total_verts=8_000_000,
         blur_sigma_px=1.75, compute_residual_normal=false, normal_strength=2.0,
-        weld_include_uv=false))]
+        weld_include_uv=false, use_qem=false, qem_grid=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         min_edge_len_m: f32,
@@ -55,6 +61,8 @@ impl Params {
         compute_residual_normal: bool,
         normal_strength: f32,
         weld_include_uv: bool,
+        use_qem: bool,
+        qem_grid: u32,
     ) -> Self {
         Self {
             min_edge_len_m,
@@ -66,6 +74,8 @@ impl Params {
             compute_residual_normal,
             normal_strength,
             weld_include_uv,
+            use_qem,
+            qem_grid,
         }
     }
 }

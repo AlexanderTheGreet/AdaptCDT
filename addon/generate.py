@@ -91,6 +91,8 @@ def generate(context, objects, log=print):
     scene = context.scene
     st = scene.adaptcdt
     ac = core()
+    if st.remesh_engine == "QEM" and not hasattr(ac.Params(), "use_qem"):
+        raise RuntimeError("QEM selected, but the installed adaptcdt_core wheel predates QEM; rebuild/install it.")
 
     objs = [o for o in objects if o.type == "MESH" and o.adaptcdt.disp_image is not None]
     if not objs:
@@ -149,6 +151,9 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     # ── Step 1: engine, once per used tier ──
     meshes = {}
     residual = None
+    requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
+    if not gen_tiers:
+        log(f"[AdaptCDT] {name}: requested {requested}; Base LOD only, no engine executed")
     for k, t in enumerate(gen_tiers):
         pooled = np.zeros(n_verts, np.float32)
         for i in inst:
@@ -162,8 +167,24 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             max_total_verts=st.max_total_verts, blur_sigma_px=st.blur_sigma_px,
             compute_residual_normal=bool(st.generate_normal_maps and residual is None),
             normal_strength=st.normal_strength)
-        out = ac.process_mesh(**arrays, vert_epsilon=eps, disp_map=gray, disp_height_m=H_rep / s_rep,
-                              midlevel=rep.adaptcdt.midlevel, params=params)
+        if requested == "qem":
+            params.use_qem = True
+        try:
+            out = ac.process_mesh(**arrays, vert_epsilon=eps, disp_map=gray, disp_height_m=H_rep / s_rep,
+                                  midlevel=rep.adaptcdt.midlevel, params=params)
+        except Exception as exc:
+            raise RuntimeError(f"{name} LOD{t} ({requested}): {exc}") from exc
+        stats = out["stats"]
+        if requested == "qem":
+            if (stats.get("engine") != "qem" or stats.get("fallback_unrefined")
+                    or stats.get("qem_tiles_built", 0) < 1 or stats.get("qem_regions", 0) < 1
+                    or stats.get("qem_stamps", 0) < 1):
+                raise RuntimeError(f"{name} LOD{t}: QEM execution not confirmed by native core diagnostics")
+            log(f"[AdaptCDT] {name} LOD{t}: engine=qem regions={stats['qem_regions']} "
+                f"grid={stats['qem_grid']} tile_tris={stats['qem_tile_triangles']} "
+                f"stamps={stats['qem_stamps']} boundary_tris={stats['qem_boundary_triangles']} "
+                f"shared_edges={stats['qem_shared_edges']} seam_insertions={stats['qem_inserted_boundary_samples']} "
+                f"epsilon_m={stats['qem_epsilon_m']:.6g}")
         if out["residual_normal_map"] is not None:
             residual = out["residual_normal_map"]
         meshes[t] = out
@@ -245,7 +266,10 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
 
     return {"name": name, "tiers_present": present,
             "tris": {t: m["stats"]["tris_out"] for t, m in meshes.items()},
-            "objects": [i["obj"].name for i in inst]}
+            "objects": [i["obj"].name for i in inst],
+            "engine_requested": requested,
+            "engine_stats": {t: dict(m["stats"]) for t, m in meshes.items()},
+            "skip_reason": None if meshes else "Base LOD only; no engine executed"}
 
 
 
