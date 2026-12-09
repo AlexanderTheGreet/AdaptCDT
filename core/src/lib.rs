@@ -3,11 +3,13 @@
 //! Python entry point: `process_mesh(...)`. See docs/ENGINE_SPEC.md.
 
 pub mod cdt;
+pub mod contours;
 pub mod image_analysis;
 pub mod mask;
 pub mod params;
 pub mod pipeline;
 pub mod qem_tile;
+pub mod tile_clip;
 pub mod topology;
 
 use numpy::{PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray};
