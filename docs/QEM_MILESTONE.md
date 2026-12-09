@@ -53,8 +53,9 @@ with --python-exit-code 1.
 
 - Existing input is one displacement map/height per mesh. This milestone
   preserves material IDs but does not implement independent material images.
-- Per-tier uniform epsilon is the minimum of the existing legacy camera
-  epsilon array. Camera/AABB redesign is a separate task.
+- Step 0 now uses a conservative world-space SOURCE AABB per object and frame.
+  Per-tier uniform epsilon is max-pooled across cameras and instances, in
+  mesh-local units. See CAMERA_LOD_MILESTONE.md.
 - QEM builds one tile per process_mesh call, using the largest physical UV
   axis scale. The input grid is capped; full-resolution fidelity for arbitrary
   narrow features on very large textures is not guaranteed by this milestone.

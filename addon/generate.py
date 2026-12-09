@@ -123,6 +123,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     arrays = mesh_io.read_arrays(source, uv_name)
     flat = mesh_io.source_is_flat_shaded(source)
     n_verts = len(arrays["positions"])
+    source_bounds = sse.local_aabb(arrays["positions"])
     gray = image_to_array(rep.adaptcdt.disp_image)
     if rep.adaptcdt.disp_image.colorspace_settings.name != "Non-Color":
         log(f"[AdaptCDT] warning: '{rep.adaptcdt.disp_image.name}' is not Non-Color; heights may be distorted")
@@ -131,15 +132,30 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     inst = []
     for o in gobjs:
         s = o.adaptcdt
-        effs = []
+        samples = []
+        local_ppms = []
         for snap in snaps:
-            e = scan.effective_ppm(arrays["positions"], arrays["normals"], snap["mats"][o.name], snap["cams"],
-                                   st.grazing_k, st.frustum_margin, st.outside_min_ppm) * s.priority
-            effs.append(e.astype(np.float32))
-        dpx = [float(e.max()) * s.disp_height_m if len(e) else 0.0 for e in effs]
-        tiers = sse.tiers_with_hysteresis(dpx, thr, st.hysteresis, s.max_lod_index)
-        inst.append({"obj": o, "effs": effs, "dpx": dpx, "tiers": tiers,
+            matrix = snap["mats"][o.name]
+            sample = scan.object_sample(source_bounds, matrix, snap["cams"],
+                                        st.grazing_k, st.frustum_margin, st.outside_min_ppm)
+            sample["ppm"] *= s.priority
+            sample["frame"] = snap["frame"]
+            samples.append(sample)
+            # Convert screen-space error to mesh-local units conservatively,
+            # including anisotropic and animated instance scales.
+            stretch = float(np.linalg.norm(matrix[:3, :3], ord=2))
+            local_ppms.append(sample["ppm"] * stretch)
+        dpx = [sample["ppm"] * s.disp_height_m for sample in samples]
+        tiers = sse.tiers_with_hysteresis(dpx, thr, st.hysteresis, s.max_lod_index,
+                                          force_lod0=[s["near_clip"] for s in samples])
+        for sample, tier in zip(samples, tiers):
+            sample["tier"] = tier
+        inst.append({"obj": o, "samples": samples, "local_ppms": local_ppms,
+                     "dpx": dpx, "tiers": tiers,
                      "scale": _scale_of(snaps[0]["mats"][o.name])})
+        log(f"[AdaptCDT] {o.name}: object AABB visible_frames="
+            f"{sum(s['visible'] for s in samples)}/{len(samples)}, "
+            f"PPM_max={max(s['ppm'] for s in samples):.3f}, tiers={sorted(set(tiers))}")
 
     present = sorted({t for i in inst for t in i["tiers"]})
     gen_tiers = [t for t in present if t < base_tier]
@@ -154,13 +170,13 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
     if not gen_tiers:
         log(f"[AdaptCDT] {name}: requested {requested}; Base LOD only, no engine executed")
-    for k, t in enumerate(gen_tiers):
-        pooled = np.zeros(n_verts, np.float32)
-        for i in inst:
-            for e, tt in zip(i["effs"], i["tiers"]):
-                if tt == t:
-                    pooled = np.maximum(pooled, e)
-        eps = (sse.target_epsilon(eps_px[t], pooled) / s_rep).astype(np.float32)
+    tolerances = {}
+    for t in gen_tiers:
+        pooled = max((ppm for i in inst for ppm, tt in zip(i["local_ppms"], i["tiers"])
+                      if tt == t), default=0.0)
+        eps = sse.uniform_epsilon(eps_px[t], pooled, n_verts)
+        tolerances[t] = float(sse.target_epsilon(eps_px[t], pooled))
+        log(f"[AdaptCDT] {name} LOD{t}: uniform_epsilon_local={tolerances[t]:.6g}")
         params = ac.Params(
             min_edge_len_m=st.min_edge_len_m / s_rep, corner_angle_deg=st.corner_angle_deg,
             mask_falloff_m=st.mask_falloff_m / s_rep, max_verts_per_face=st.max_verts_per_face,
@@ -269,6 +285,8 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             "objects": [i["obj"].name for i in inst],
             "engine_requested": requested,
             "engine_stats": {t: dict(m["stats"]) for t, m in meshes.items()},
+            "camera_analysis": {i["obj"].name: i["samples"] for i in inst},
+            "epsilon_local_by_tier": tolerances,
             "skip_reason": None if meshes else "Base LOD only; no engine executed"}
 
 

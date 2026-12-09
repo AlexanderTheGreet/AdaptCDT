@@ -17,7 +17,7 @@ class AdaptCDTSceneSettings(PropertyGroup):
                                description="Sample the whole frame range; otherwise only the current frame")
     frame_step: IntProperty(name="Frame Step", default=5, min=1, soft_max=50)
     grazing_k: FloatProperty(name="Grazing Factor k", default=1.0, min=0.0, soft_max=4.0,
-                             description="W_angle = 1 + k * (1 - |N.V|)")
+                             description="Conservative object-wide grazing detail boost (1 + k); no vertex-wise density variation")
     frustum_margin: FloatProperty(name="Frustum Margin", default=0.1, min=0.0, max=2.0,
                                   description="Extra screen margin (fraction) still counted as visible")
     outside_min_ppm: FloatProperty(name="Off-screen Min PPM", default=0.0, min=0.0,
