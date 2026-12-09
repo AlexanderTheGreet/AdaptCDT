@@ -121,7 +121,7 @@ fn explicit_qem_preserves_narrow_groove_and_planar_storage() {
             let wb=(q-a).perp_dot(c-a)/den;
             let wc=(b-a).perp_dot(q-a)/den;
             let wa=1.0-wb-wc;
-            if wa.min(wb).min(wc)<-1e-6 {continue;}
+            if wa.min(wb).min(wc)< -1e-6 {continue;}
             let h=wa*img.sample(a.x,a.y) as f64+wb*img.sample(b.x,b.y) as f64
                 +wc*img.sample(c.x,c.y) as f64;
             assert!((h-img.sample(q.x,q.y) as f64).abs()*0.1<=0.00202,
