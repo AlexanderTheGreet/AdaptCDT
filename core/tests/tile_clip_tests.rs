@@ -172,3 +172,53 @@ fn invalid_contour_and_budget_are_errors_not_fallbacks() {
     r.boundary.pop();
     assert!(build_contours(&r,&tris).is_err());
 }
+
+
+#[test]
+fn collinear_source_corners_on_clipped_edges_are_not_lost() {
+    // An off-grid chart boundary crosses non-dyadic tile diagonals, with
+    // collinear original corners on its top and bottom contour.
+    let mut tris=quad(0.08,0.37,0.11,0.67,DVec2::ZERO,3).to_vec();
+    tris.extend(quad(0.37,0.88,0.11,0.67,DVec2::ZERO,3));
+    let em=edges(&tris);
+    let r=merge_coplanar_regions(&tris,&em);
+    assert_eq!(r.len(),1);
+    let c=build_contours(&r[0],&tris).unwrap();
+    let tile=Tile {
+        uv:vec![DVec2::ZERO,DVec2::X,DVec2::ONE,DVec2::Y,DVec2::new(7.0/24.0,3.0/24.0)],
+        triangles:vec![[0,1,4],[1,2,4],[2,3,4],[3,0,4]],
+    };
+    let out=clip_tile(&tile,&c,ClipLimits::default()).unwrap();
+    assert_conforming(&out,&em,0.8*0.56);
+    for y in [0.11,0.67] {
+        assert!(out.triangles.iter().flat_map(|t|t.vertices.iter())
+            .any(|v|(v.uv-DVec2::new(0.37,y)).length()<1e-10 && v.boundary.len()>=2));
+    }
+}
+
+#[test]
+fn hole_inside_one_tile_triangle_and_coincident_outer_edges() {
+    // The complete hole is contained in the lower triangle of a two-face
+    // tile, while the exterior coincides with all four tile borders.
+    let xs=[0.0,0.65,0.8,1.0];
+    let ys=[0.0,0.1,0.2,1.0];
+    let mut tris=Vec::new();
+    for y in 0..3 { for x in 0..3 {
+        if x==1 && y==1 { continue; }
+        tris.extend(quad(xs[x],xs[x+1],ys[y],ys[y+1],DVec2::ZERO,7));
+    }}
+    let em=edges(&tris);
+    let r=merge_coplanar_regions(&tris,&em);
+    assert_eq!(r.len(),1);
+    let c=build_contours(&r[0],&tris).unwrap();
+    let tile=Tile { uv:vec![DVec2::ZERO,DVec2::X,DVec2::ONE,DVec2::Y],triangles:vec![[0,1,2],[0,2,3]] };
+    let out=clip_tile(&tile,&c,ClipLimits::default()).unwrap();
+    assert_conforming(&out,&em,0.985);
+    for t in &out.triangles {
+        let [a,b,c]=t.vertices.each_ref().map(|v|v.uv);
+        for i in 1..10 { for j in 1..10-i {
+            let p=a*(i as f64/10.0)+b*(j as f64/10.0)+c*((10-i-j) as f64/10.0);
+            assert!(!(p.x>0.65+1e-9 && p.x<0.8-1e-9 && p.y>0.1+1e-9 && p.y<0.2-1e-9));
+        }}
+    }
+}
