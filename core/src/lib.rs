@@ -9,6 +9,7 @@ pub mod mask;
 pub mod params;
 pub mod pipeline;
 pub mod qem_tile;
+pub mod seam_sync;
 pub mod tile_clip;
 pub mod topology;
 
