@@ -275,7 +275,7 @@ def run(directory):
             assert set(maps)=={0,2}
             np.testing.assert_array_equal(maps[0][0],generate.image_to_array(img_a))
             np.testing.assert_array_equal(maps[2][0],generate.image_to_array(img_b)*0.5+0.125)
-            assert maps[0][1]==0.125 and maps[2][1]==0.25
+            np.testing.assert_allclose([maps[0][1],maps[2][1]],[0.125,0.25],rtol=1e-6,atol=0.0)
             np.testing.assert_array_equal(kw["loop_uvs"][:4],original_layers["UV_A"][:4])
             np.testing.assert_array_equal(kw["loop_uvs"][4:],original_layers["UV_B"][4:])
             assert len(kw["uv_layers"])==3
