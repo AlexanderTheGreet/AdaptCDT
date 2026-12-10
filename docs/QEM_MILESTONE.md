@@ -51,8 +51,9 @@ with --python-exit-code 1.
 
 ## Scope / limitations
 
-- Existing input is one displacement map/height per mesh. This milestone
-  preserves material IDs but does not implement independent material images.
+- The original common-map entry point remains available. The subsequent
+  process_mesh_materials route supports independent material maps; see
+  MATERIAL_DISPLACEMENT_MILESTONE.md.
 - Step 0 now uses a conservative world-space SOURCE AABB per object and frame.
   Per-tier uniform epsilon is max-pooled across cameras and instances, in
   mesh-local units. See CAMERA_LOD_MILESTONE.md.

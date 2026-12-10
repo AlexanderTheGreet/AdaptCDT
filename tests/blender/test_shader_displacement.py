@@ -348,7 +348,13 @@ def run(directory):
     different=make_material("Different_image",img2)
     mixed=mesh_object("Mixed",[shared,different])
     select(mixed)
-    assert_skip(mixed,"different displacement image, UV or transform")
+    # The legacy engine still cannot handle heterogeneous maps.
+    # The new QEM route has its own end-to-end multi-material test.
+    st.remesh_engine="CDT"
+    try:
+        assert_skip(mixed,"different displacement image, UV or transform")
+    finally:
+        st.remesh_engine="QEM"
     assert linked(shared) and linked(different)
 
     # Explicit image assignment is a manual override of all used slots;

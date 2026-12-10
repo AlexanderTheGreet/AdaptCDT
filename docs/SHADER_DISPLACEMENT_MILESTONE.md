@@ -1,5 +1,9 @@
 # Automatic shader displacement milestone (part 1)
 
+Historical scope of part 1: the subsequent heterogeneous QEM support is
+specified in MATERIAL_DISPLACEMENT_MILESTONE.md. Legacy CDT still uses
+one image and retains the heterogeneous skip.
+
 Auto detection is the default when the object's optional manual override
 image is empty. The old explicit manual image/height/midlevel fields remain
 compatible with existing scenes/scripts. Setting an image explicitly
