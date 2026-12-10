@@ -1,8 +1,8 @@
 # AdaptCDT
 
-UV-space **adaptive Constrained Delaunay Triangulation** displacement remesher and native LOD system for **Blender 5.3+**.
+UV-space **periodic QEM adaptive displacement remesher** and native LOD system for **Blender 5.3+** (legacy per-triangle CDT remains available).
 
-* `core/` – Rust engine (`adaptcdt-core`, PyO3 + rust-numpy): adaptive planar CDT + `disp_mask` only.
+* `core/` – Rust engine (`adaptcdt-core`, PyO3 + rust-numpy): adaptive planar QEM / legacy CDT + `disp_mask` only.
 * `addon/` – Blender extension: Step 0 (multi-camera / timeline SSE, LOD tiers, fade distances),
   in-place mesh replacement with a `*_SOURCE` backup, and the native `Adaptive_LOD_Switch` Geometry Nodes setup.
 * `docs/` – `ARCHITECTURE.md`, `ENGINE_SPEC.md` (source of truth).
@@ -37,14 +37,16 @@ blender --factory-startup -b --python tests/blender/test_generate.py   # end-to-
 
 ## Usage
 
-1. Give the mesh a UV map and assign a height map (**Non-Color**) in *3D View > Sidebar > AdaptCDT*.
-2. Set the physical displacement height (m), the cameras / timeline options and press **Generate Adaptive LODs**.
+1. Select the mesh objects. Use a supported UV-mapped displacement shader and a scene camera. The **Advanced / Manual override** panel is optional (and collapsed by default).
+2. In *3D View > Sidebar > AdaptCDT*, leave **Target Detail (cm)** at the default **0.5 cm** or adjust it, then press **Generate**. QEM is the default. The detail size is a preference, not a hard minimum: narrow height features can retain finer edges. **Restore** works on selected generated objects only.
 3. The object keeps its identity: its mesh is replaced in place (LOD tier of highest quality used), the
    original lives on as `Name_SOURCE` (fake user). Further tiers are hidden helper objects `Name_LODn`
    referenced by the `Adaptive_LOD_Switch` modifier. `LOD_Slot`, `Fade_Start`, `Fade_End` are keyframed
    when the camera / focal length animates.
 4. In materials, use the `AdaptCDT_Normal_Blend` node group: `disp_fade` (written by Geometry Nodes)
    cross-fades the Residual and Full normal maps (`<image>_ResidualN`, `<image>_FullN`).
+
+See [Simple workflow and detail target](docs/SIMPLE_WORKFLOW_MILESTONE.md) for the selection contract, unit conversion and regression commands.
 
 ## Notes / limits
 

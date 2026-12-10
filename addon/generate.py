@@ -75,9 +75,31 @@ def _material_candidates(meshes):
     return list(mats.values())
 
 
-def restore(bpy, objects, log=print):
+def _selected_mesh_candidates(context, objects=None):
+    """Restrict the public Generate/Restore paths to actual selection.
+
+    An explicit list may narrow the selection, but may not expand it.
+    Deduplicate object identities so a linked group is processed once.
+    """
+    selected = {o.as_pointer():o for o in context.selected_objects if o.type=="MESH"}
+    chosen, ignored = [], []
+    seen = set()
+    for o in (selected.values() if objects is None else objects):
+        if o.type!="MESH" or o.as_pointer() in seen:
+            continue
+        key = o.as_pointer()
+        seen.add(key)
+        (chosen if key in selected else ignored).append(o)
+    return chosen,ignored
+
+
+def restore(bpy, objects=None, log=print, *, context=None):
     """Restore only complete selected source groups; never affect other users."""
-    selected = {o.as_pointer() for o in objects if o.type == "MESH"}
+    objects,ignored = _selected_mesh_candidates(bpy.context if context is None else context,objects)
+    for o in ignored:
+        log(f"[AdaptCDT] {o.name}: Restore skipped: object is not selected")
+    selected = {o.as_pointer() for o in objects}
+    restored_count = 0
     done = set()
     for o in objects:
         if o.type != "MESH":
@@ -118,6 +140,10 @@ def restore(bpy, objects, log=print):
             bpy.data.meshes.remove(current)
         bpy.data.meshes.remove(src)
         displacement.cleanup_copies(bpy,candidates)
+        restored_count += len(users)
+        for u in users:
+            log(f"[AdaptCDT] {u.name}: restored original mesh and materials")
+    return restored_count
 
 
 def _skip(o, reason, requested, log):
@@ -128,18 +154,20 @@ def _skip(o, reason, requested, log):
             "camera_analysis":{},"epsilon_local_by_tier":{}}
 
 
-def generate(context, objects, log=print):
+def generate(context, objects=None, log=print):
     import bpy
     scene = context.scene
     st = scene.adaptcdt
     requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
+    objs,ignored = _selected_mesh_candidates(context,objects)
+    reports = [_skip(o,"object is not selected",requested,log) for o in ignored]
+    if not objs:
+        if reports:
+            return reports
+        raise RuntimeError("No mesh objects selected.")
     ac = core()
     if requested == "qem" and not hasattr(ac.Params(), "use_qem"):
         raise RuntimeError("QEM selected, but the installed adaptcdt_core wheel predates QEM; rebuild/install it.")
-
-    objs = [o for o in objects if o.type == "MESH"]
-    if not objs:
-        raise RuntimeError("No mesh objects selected.")
 
     groups: dict[int, list] = {}
     for o in objs:
@@ -150,7 +178,6 @@ def generate(context, objects, log=print):
     snaps = scan.snapshot_scene(scene, frames, objs, st.camera_mode)
     thr, eps_px = sse.tier_table(st.max_tiers)
     base_tier = len(thr)
-    reports = []
     cache = {}
     for gobjs in groups.values():
         # Never change an unselected linked mesh user. All selected linked
@@ -231,6 +258,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         s = o.adaptcdt
         samples = []
         local_ppms = []
+        stretches = []
         for snap in snaps:
             matrix = snap["mats"][o.name]
             sample = scan.object_sample(source_bounds, matrix, snap["cams"],
@@ -242,6 +270,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             # including anisotropic and animated instance scales.
             stretch = float(np.linalg.norm(matrix[:3, :3], ord=2))
             local_ppms.append(sample["ppm"] * stretch)
+            stretches.append(stretch)
         obj_scale = _scale_of(snaps[0]["mats"][o.name])
         height_m = spec.world_height(obj_scale)
         dpx = [sample["ppm"] * height_m for sample in samples]
@@ -249,7 +278,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
                                           force_lod0=[s["near_clip"] for s in samples])
         for sample, tier in zip(samples, tiers):
             sample["tier"] = tier
-        inst.append({"obj": o, "samples": samples, "local_ppms": local_ppms,
+        inst.append({"obj": o, "samples": samples, "local_ppms": local_ppms, "stretches": stretches,
                      "dpx": dpx, "tiers": tiers,
                      "scale": obj_scale, "height_m": height_m,
                      "local_strength": 1.0/obj_scale if multi else spec.local_strength(obj_scale)})
@@ -272,6 +301,12 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     meshes = {}
     residual = None
     requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
+    detail_local = (sse.detail_target_local(st.target_detail_cm,scene.unit_settings.scale_length,
+                    max(max(i["stretches"]) for i in inst)) if requested=="qem"
+                    else st.min_edge_len_m/s_rep)
+    if requested=="qem":
+        log(f"[AdaptCDT] {name}: soft detail target={st.target_detail_cm:.6g} cm "
+            f"(mesh-local {detail_local:.6g}); finer features allowed")
     if not gen_tiers:
         reason = "Base LOD only; no engine executed"
         log(f"[AdaptCDT] {name}: {reason}; original shader retained")
@@ -281,7 +316,9 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
                 "objects":[i["obj"].name for i in inst],"engine_requested":requested,
                 "engine_stats":{},"camera_analysis":{i["obj"].name:i["samples"] for i in inst},
                 "epsilon_local_by_tier":{},"skip_reason":reason,
-                "status":"base","displacement":spec.describe()}
+                "status":"base","displacement":spec.describe(),
+                "target_detail_cm":float(st.target_detail_cm) if requested=="qem" else None,
+                "target_detail_local":detail_local if requested=="qem" else None}
     tolerances = {}
     for t in gen_tiers:
         pooled = max((ppm for i in inst for ppm, tt in zip(i["local_ppms"], i["tiers"])
@@ -290,7 +327,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         tolerances[t] = float(sse.target_epsilon(eps_px[t], pooled))
         log(f"[AdaptCDT] {name} LOD{t}: uniform_epsilon_local={tolerances[t]:.6g}")
         params = ac.Params(
-            min_edge_len_m=st.min_edge_len_m / s_rep, corner_angle_deg=st.corner_angle_deg,
+            min_edge_len_m=detail_local, corner_angle_deg=st.corner_angle_deg,
             mask_falloff_m=st.mask_falloff_m / s_rep, max_verts_per_face=st.max_verts_per_face,
             max_total_verts=st.max_total_verts, blur_sigma_px=st.blur_sigma_px,
             compute_residual_normal=bool(st.generate_normal_maps and residual is None),
@@ -326,6 +363,9 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
                     or stats.get("qem_tiles_built", 0) < 1 or stats.get("qem_regions", 0) < 1
                     or stats.get("qem_stamps", 0) < 1):
                 raise RuntimeError(f"{name} LOD{t}: QEM execution not confirmed by native core diagnostics")
+            native_target = stats.get("qem_target_detail_local")
+            if native_target is None or not np.isclose(native_target,detail_local,rtol=1e-6,atol=0.0):
+                raise RuntimeError(f"{name} LOD{t}: native soft detail target not confirmed; rebuild/install the current wheel")
             log(f"[AdaptCDT] {name} LOD{t}: engine=qem regions={stats['qem_regions']} "
                 f"grid={stats['qem_grid']} tile_tris={stats['qem_tile_triangles']} "
                 f"stamps={stats['qem_stamps']} boundary_tris={stats['qem_boundary_triangles']} "
@@ -434,7 +474,9 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             "camera_analysis": {i["obj"].name: i["samples"] for i in inst},
             "epsilon_local_by_tier": tolerances,
             "skip_reason": None, "status": "generated",
-            "displacement": spec.describe()}
+            "displacement": spec.describe(),
+            "target_detail_cm": float(st.target_detail_cm) if requested=="qem" else None,
+            "target_detail_local": detail_local if requested=="qem" else None}
 
 
 

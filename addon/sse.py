@@ -37,6 +37,24 @@ def target_epsilon(tolerance_px, eff_ppm, huge=HUGE_EPS_M):
     return np.minimum(eps, huge).astype(np.float32)
 
 
+def detail_target_local(detail_cm, metres_per_world_unit, max_world_stretch):
+    """Physical soft target -> mesh-local length, independent of UI units.
+
+    Use the largest sampled linear stretch across the mesh instances. For
+    shared/animated objects this is conservative: no instance is assigned
+    a larger nominal physical target merely because another is smaller.
+    This is a preference, not the heightfield error tolerance or a hard
+    lower edge-length bound.
+    """
+    values = np.asarray([detail_cm,metres_per_world_unit,max_world_stretch],dtype=np.float64)
+    if not np.isfinite(values).all() or np.any(values<=0.0):
+        raise ValueError("detail target, scene unit scale and object stretch must be finite and positive")
+    result = float(values[0]*0.01/(values[1]*values[2]))
+    if not np.isfinite(result) or result<=0.0:
+        raise ValueError("invalid mesh-local detail target")
+    return result
+
+
 def local_aabb(points):
     """Bounds of the undisplaced SOURCE mesh, calculated once per mesh."""
     points = np.asarray(points, dtype=np.float64)

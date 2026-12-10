@@ -420,6 +420,7 @@ fn run_qem(inp:&MeshInput,params:&Params,material_maps:Option<&BTreeMap<u16,Mate
         qem_shared_edges:sync.stats.shared_edges,
         qem_inserted_boundary_samples:sync.stats.inserted_boundary_samples,
         qem_epsilon_m:epsilon,
+        qem_target_detail_local:params.min_edge_len_m as f64,
         ..Stats::default()
     };
     let mut mesh=assemble(&contours,&sync,&em,&grid,params,stats)?;

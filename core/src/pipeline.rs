@@ -21,6 +21,7 @@ pub struct Stats {
     pub qem_shared_edges: usize,
     pub qem_inserted_boundary_samples: usize,
     pub qem_epsilon_m: f64,
+    pub qem_target_detail_local: f64,
     pub tris_in: usize,
     pub tris_out: usize,
     pub verts_out: usize,

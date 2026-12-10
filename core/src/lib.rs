@@ -125,6 +125,7 @@ fn mesh_dict<'py>(py:Python<'py>,out:MeshOutput,dh:usize,dw:usize)
     s.set_item("qem_shared_edges", out.stats.qem_shared_edges)?;
     s.set_item("qem_inserted_boundary_samples", out.stats.qem_inserted_boundary_samples)?;
     s.set_item("qem_epsilon_m", out.stats.qem_epsilon_m)?;
+    s.set_item("qem_target_detail_local", out.stats.qem_target_detail_local)?;
     d.set_item("stats", s)?;
     Ok(d)
 }

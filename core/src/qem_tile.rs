@@ -73,7 +73,9 @@ struct Vertex {
     alive: bool,
 }
 
-type Candidate = Reverse<(u64, usize, usize, u64, u64)>;
+// First prefer edges shorter than the physical soft target, then use
+// QEM cost and deterministic endpoint/version tie-breaks.
+type Candidate = Reverse<(u8, u64, usize, usize, u64, u64)>;
 
 struct Decimator<'a> {
     img: &'a Gray,
@@ -173,11 +175,16 @@ impl<'a> Decimator<'a> {
         let vb = &self.vertices[b];
         let q = va.q.add(vb.q);
         let len = (va.uv - vb.uv).length() * self.opt.uv_scale_m;
-        // A small positive length penalty prioritises removal of short edges without a hard cap.
+        // Soft preference: try sub-target edges before longer ones, but
+        // never accept a collapse merely because the edge is short.
+        // valid() still enforces the unchanged heightfield, link, winding
+        // and aspect-ratio checks. Both classes may be collapsed; flat
+        // regions can become much coarser than the target.
         let s = self.opt.target_detail_m.max(1e-9);
+        let priority = if len < s { 0u8 } else { 1u8 };
         let score = q.error(vb.p) + self.opt.epsilon_m.powi(2) * 1e-5 * (len / s).powi(2);
         if score.is_finite() {
-            self.heap.push(Reverse((score.to_bits(), a, b, va.version, vb.version)));
+            self.heap.push(Reverse((priority, score.to_bits(), a, b, va.version, vb.version)));
         }
     }
 
@@ -274,7 +281,7 @@ impl<'a> Decimator<'a> {
     }
 
     fn run(mut self) -> Tile {
-        while let Some(Reverse((_,a,b,va,vb))) = self.heap.pop() {
+        while let Some(Reverse((_,_,a,b,va,vb))) = self.heap.pop() {
             if self.opt.triangle_budget.is_some_and(|budget| self.count <= budget) { break; }
             if !self.vertices[a].alive || !self.vertices[b].alive
                 || self.vertices[a].version != va || self.vertices[b].version != vb { continue; }
@@ -343,6 +350,63 @@ mod tests {
     fn opts() -> TileOptions {
         TileOptions { grid: 32, uv_scale_m: 1.0, height_m: 0.1,
             epsilon_m: 0.002, target_detail_m: 0.005, triangle_budget: None }
+    }
+
+    #[test]
+    fn short_edge_preference_is_not_a_collapse_acceptance_rule() {
+        let img = Gray::new(4,4,vec![0.5;16]);
+        let opt = TileOptions {grid:4,uv_scale_m:0.016,..opts()};
+        let mut d=Decimator::new(&img,opt);
+        d.heap.clear();
+        // Both actual internal grid edges: 4 mm axis edge, ~5.66 mm diagonal.
+        assert!(d.neighbors(6).contains(&7) && d.neighbors(6).contains(&12));
+        d.enqueue(6,12);
+        d.enqueue(6,7);
+        let Reverse((priority,_,a,b,_,_))=d.heap.pop().unwrap();
+        assert_eq!((priority,a,b),(0,6,7));
+        let Reverse((priority,_,a,b,_,_))=d.heap.pop().unwrap();
+        assert_eq!((priority,a,b),(1,6,12));
+    }
+
+    #[test]
+    fn soft_five_mm_target_can_retain_sub_target_groove_edges() {
+        let n=32usize;
+        let img=Gray::new(n,n,(0..n*n).map(|i|
+            if i%n==8 || i%n==9 {0.0} else {1.0}).collect());
+        let opt=TileOptions {grid:n,uv_scale_m:0.02,height_m:0.01,
+            epsilon_m:0.0002,target_detail_m:0.005,triangle_budget:None};
+        let t=build_tile(&img,opt).unwrap();
+        assert!(t.triangles.len()>2);
+        // A 1.25 mm groove in a 20 mm tile requires finer-than-5 mm edges.
+        assert!(t.triangles.iter().any(|f|(0..3).any(|k|
+            (t.uv[f[k]]-t.uv[f[(k+1)%3]]).length()*opt.uv_scale_m<opt.target_detail_m)));
+        let area:f64=t.triangles.iter().map(|f| {
+            let [a,b,c]=f.map(|i|t.uv[i]);
+            let cross=(b-a).perp_dot(c-a);
+            assert!(cross>0.0);
+            cross*0.5
+        }).sum();
+        assert!((area-1.0).abs()<1e-9);
+        for y in 0..=n { for x in 0..=n {
+            let p=DVec2::new(x as f64/n as f64,y as f64/n as f64);
+            let mut found=false;
+            for f in &t.triangles {
+                let [a,b,c]=f.map(|i|t.uv[i]);
+                let den=(b-a).perp_dot(c-a);
+                let wb=(p-a).perp_dot(c-a)/den;
+                let wc=(b-a).perp_dot(p-a)/den;
+                let wa=1.0-wb-wc;
+                if wa.min(wb).min(wc)>= -1e-10 {
+                    let z=wa*img.sample(a.x,a.y) as f64+wb*img.sample(b.x,b.y) as f64
+                        +wc*img.sample(c.x,c.y) as f64;
+                    assert!((z-img.sample(p.x,p.y) as f64).abs()*opt.height_m
+                        <= opt.epsilon_m+1e-9);
+                    found=true;
+                    break;
+                }
+            }
+            assert!(found,"uncovered UV sample {p:?}");
+        }}
     }
 
     #[test]

@@ -6,6 +6,11 @@ from bpy.types import PropertyGroup
 
 
 class AdaptCDTSceneSettings(PropertyGroup):
+    # The only primary quality control. Explicit centimetres keep the
+    # physical target independent of Blender's display unit system.
+    target_detail_cm: FloatProperty(name="Target Detail (cm)", default=0.5,
+        min=0.001, soft_min=0.05, soft_max=10.0, precision=3,
+        description="Soft QEM edge-size preference in centimetres; important features may require smaller triangles")
     # Step 0
     camera_mode: EnumProperty(
         name="Cameras",
@@ -31,11 +36,11 @@ class AdaptCDTSceneSettings(PropertyGroup):
     fade_end_px: FloatProperty(name="Fade End (px)", default=1.0, min=0.001,
                                description="Displacement height in pixels where the surface is flat")
     min_fade_floor: FloatProperty(name="Min Fade Floor", default=0.0, min=0.0, max=1.0, subtype="FACTOR")
-    # Engine (temporary explicit selector for the QEM milestone)
+    # Advanced / compatibility controls
     remesh_engine: EnumProperty(name="Remesh Engine", items=[
         ("CDT", "Greedy CDT (legacy)", "Existing per-triangle refinement"),
-        ("QEM", "Periodic UV QEM (experimental)", "Region clipping and synchronized seams; no fallback")], default="CDT")
-    min_edge_len_m: FloatProperty(name="Min Edge Length (m)", default=0.002, min=1e-5, unit="LENGTH")
+        ("QEM", "Periodic UV QEM", "Region clipping and synchronized seams; no fallback")], default="QEM")
+    min_edge_len_m: FloatProperty(name="Legacy CDT Min Edge Length (m)", default=0.002, min=1e-5, unit="LENGTH")
     corner_angle_deg: FloatProperty(name="Corner Angle", default=45.0, min=0.0, max=180.0)
     mask_falloff_m: FloatProperty(name="Mask Falloff (m)", default=0.02, min=0.0, unit="LENGTH")
     max_verts_per_face: IntProperty(name="Max Verts / Face", default=4096, min=4)
