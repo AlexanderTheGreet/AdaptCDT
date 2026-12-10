@@ -161,11 +161,13 @@ def generate(context, objects, log=print):
             continue
         source = gobjs[0].adaptcdt.source_mesh or gobjs[0].data
         try:
-            specs = [displacement.discover_object(o,source,cache) for o in gobjs]
+            specs = [displacement.discover_object(o,source,cache,allow_multi=requested=="qem") for o in gobjs]
             spec = specs[0]
             if any(s.signature()!=spec.signature() for s in specs[1:]):
                 raise displacement.UnsupportedDisplacement("linked mesh users have different displacement settings")
-            if spec.mode == "auto":
+            if spec.mode in {"auto","auto_multi"}:
+                if spec.mode=="auto_multi" and not hasattr(ac,"process_mesh_materials"):
+                    raise displacement.UnsupportedDisplacement("native wheel predates multi-material QEM; rebuild/install it")
                 for o in gobjs:
                     scales = [displacement.uniform_object_scale(sn["mats"][o.name]) for sn in snaps]
                     if max(scales)-min(scales) > 1e-5*max(scales):
@@ -175,7 +177,10 @@ def generate(context, objects, log=print):
         except displacement.UnsupportedDisplacement as e:
             reports.extend(_skip(o,str(e),requested,log) for o in gobjs)
             continue
-        reports.append(_process_group(bpy,scene,st,ac,gobjs,frames,snaps,thr,eps_px,base_tier,log,spec))
+        try:
+            reports.append(_process_group(bpy,scene,st,ac,gobjs,frames,snaps,thr,eps_px,base_tier,log,spec))
+        except displacement.UnsupportedDisplacement as e:
+            reports.extend(_skip(o,str(e),requested,log) for o in gobjs)
     return reports
 
 
@@ -186,22 +191,39 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     # until all requested native LODs have completed successfully.
     source = rep.adaptcdt.source_mesh or data_mesh
     name = mesh_io.base_name(source.name) if rep.adaptcdt.source_mesh else source.name
-    uv_name = spec.height.uv_name
-    arrays = mesh_io.read_arrays(source, uv_name)
+    multi = isinstance(spec,displacement.MaterialDisplacements)
+    if multi:
+        by_mat = spec.materials
+        slots = sorted(by_mat)
+        uv_name = by_mat[slots[0]].height.uv_name
+        try:
+            arrays,source_uvs = mesh_io.read_material_arrays(source,by_mat)
+        except ValueError as exc:
+            raise displacement.UnsupportedDisplacement(str(exc)) from exc
+    else:
+        uv_name = spec.height.uv_name
+        arrays = mesh_io.read_arrays(source,uv_name)
     flat = mesh_io.source_is_flat_shaded(source)
     n_verts = len(arrays["positions"])
     source_bounds = sse.local_aabb(arrays["positions"])
-    img = spec.height.image
-    raw = image_to_array(img)
-    # The same affine function is evaluated by the native GN Math node.
-    # A negative shader scale is encoded by negating the engine heightfield
-    # (the native QEM engine requires a positive displacement scale).
-    sign = -1.0 if spec.scale < 0 else 1.0
-    gray = np.ascontiguousarray((raw * spec.height.a + spec.height.b) * sign,dtype=np.float32)
-    if not gray.size or not np.isfinite(gray).all():
-        raise RuntimeError(f"{name}: invalid displacement pixels")
-    if img.colorspace_settings.name != "Non-Color":
-        log(f"[AdaptCDT] warning: '{img.name}' is not Non-Color; heights may be distorted")
+    def heightfield(s):
+        img = s.height.image
+        raw = image_to_array(img)
+        sign = -1.0 if s.scale < 0 else 1.0
+        gray = np.ascontiguousarray((raw*s.height.a+s.height.b)*sign,dtype=np.float32)
+        if not gray.size or not np.isfinite(gray).all():
+            raise RuntimeError(f"{name}: invalid displacement pixels")
+        if img.colorspace_settings.name!="Non-Color":
+            log(f"[AdaptCDT] warning: '{img.name}' is not Non-Color; heights may be distorted")
+        return gray,sign
+
+    if multi:
+        grays = {i:heightfield(s)[0] for i,s in by_mat.items()}
+        ranges = {i:(g.shape,float(g.min()),float(g.max())) for i,g in grays.items()}
+    else:
+        img = spec.height.image
+        gray,sign = heightfield(spec)
+        ranges = {0:(gray.shape,float(gray.min()),float(gray.max()))}
 
     # ── Step 0: per instance, per frame ──
     inst = []
@@ -230,7 +252,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         inst.append({"obj": o, "samples": samples, "local_ppms": local_ppms,
                      "dpx": dpx, "tiers": tiers,
                      "scale": obj_scale, "height_m": height_m,
-                     "local_strength": spec.local_strength(obj_scale)})
+                     "local_strength": 1.0/obj_scale if multi else spec.local_strength(obj_scale)})
         log(f"[AdaptCDT] {o.name}: object AABB visible_frames="
             f"{sum(s['visible'] for s in samples)}/{len(samples)}, "
             f"PPM_max={max(s['ppm'] for s in samples):.3f}, tiers={sorted(set(tiers))}")
@@ -238,10 +260,14 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     present = sorted({t for i in inst for t in i["tiers"]})
     gen_tiers = [t for t in present if t < base_tier]
     s_rep = inst[0]["scale"]
-    engine_height = max(abs(i["local_strength"]) for i in inst)
+    if multi:
+        engine_maps = [(slot,grays[slot],max(abs(by_mat[slot].local_strength(i["scale"])) for i in inst))
+                       for slot in slots]
+    else:
+        engine_height = max(abs(i["local_strength"]) for i in inst)
 
     log(f"[AdaptCDT] {name}: tiers per instance {[i['tiers'] for i in inst]}, D_px max {max(max(i['dpx']) for i in inst):.2f}, "
-        f"map range [{gray.min():.2f}, {gray.max():.2f}] {gray.shape}, scale {s_rep:.3f}")
+        f"map ranges {ranges}, scale {s_rep:.3f}")
     # ── Step 1: engine, once per used tier ──
     meshes = {}
     residual = None
@@ -272,11 +298,29 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         if requested == "qem":
             params.use_qem = True
         try:
-            out = ac.process_mesh(**arrays, vert_epsilon=eps, disp_map=gray, disp_height_m=engine_height,
-                                  midlevel=spec.midlevel * sign, params=params)
+            if multi:
+                out = ac.process_mesh_materials(**arrays,vert_epsilon=eps,material_maps=engine_maps,
+                                               uv_layers=list(source_uvs.values()),params=params)
+            else:
+                out = ac.process_mesh(**arrays,vert_epsilon=eps,disp_map=gray,disp_height_m=engine_height,
+                                      midlevel=spec.midlevel*sign,params=params)
         except Exception as exc:
+            if multi and "unsupported auxiliary UV layer" in str(exc):
+                raise displacement.UnsupportedDisplacement(f"{exc}; UV layers: {list(source_uvs)}") from exc
             raise RuntimeError(f"{name} LOD{t} ({requested}): {exc}") from exc
         stats = out["stats"]
+        if multi:
+            if (set(out.get("material_stats",{}))!=set(slots)
+                    or stats.get("qem_tiles_built")!=len(slots)):
+                raise RuntimeError(f"{name} LOD{t}: separate material QEM tiles not confirmed")
+            if len(out.get("out_uv_layers",[]))!=len(source_uvs):
+                raise RuntimeError(f"{name} LOD{t}: native UV layer reconstruction missing")
+            stats["qem_materials"] = out["material_stats"]
+            out["_named_uv_layers"] = dict(zip(source_uvs,out["out_uv_layers"]))
+            out["_active_uv"] = source.uv_layers.active.name if source.uv_layers.active else ""
+            out["_render_uv"] = next((u.name for u in source.uv_layers if u.active_render),"")
+            out["_material_route"] = mesh_io.material_route(out,slots)
+            log(f"[AdaptCDT] {name} LOD{t}: QEM per-material {stats['qem_materials']}")
         if requested == "qem":
             if (stats.get("engine") != "qem" or stats.get("fallback_unrefined")
                     or stats.get("qem_tiles_built", 0) < 1 or stats.get("qem_regions", 0) < 1
@@ -287,7 +331,10 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
                 f"stamps={stats['qem_stamps']} boundary_tris={stats['qem_boundary_triangles']} "
                 f"shared_edges={stats['qem_shared_edges']} seam_insertions={stats['qem_inserted_boundary_samples']} "
                 f"epsilon_m={stats['qem_epsilon_m']:.6g}")
-        if out["residual_normal_map"] is not None:
+        if multi:
+            if out["residual_normal_maps"]:
+                residual = out["residual_normal_maps"]
+        elif out["residual_normal_map"] is not None:
             residual = out["residual_normal_map"]
         meshes[t] = out
         log(f"[AdaptCDT] {name} LOD{t}: {out['stats']['tris_in']} -> {out['stats']['tris_out']} tris, "
@@ -328,14 +375,18 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
 
     # ── Step 2b: modifier, fade, LOD keyframes ──
     tier_slot = {t: i for i, t in enumerate(slot_tiers)}
-    ng = gn.ensure_group(bpy, f"{gn.GROUP_NAME}_{name}")
+    group_name = f"{gn.GROUP_NAME}_{name}" + ("_Multi" if multi else "")
+    ng = gn.ensure_group(bpy,group_name)
     ids = gn.socket_ids(ng)
-    gn.configure_group(ng,img,slot_objects,uv_name,spec.height.a,spec.height.b)
+    if multi:
+        gn.configure_material_group(ng,by_mat,slot_objects,mesh_io.MATERIAL_ROUTE_ATTR)
+    else:
+        gn.configure_group(ng,img,slot_objects,uv_name,spec.height.a,spec.height.b)
     for i in inst:
         o, s = i["obj"], i["obj"].adaptcdt
         mod = gn.ensure_modifier(o, ng)
         gn.set_input(mod, ids["Strength"], i["local_strength"])
-        gn.set_input(mod, ids["Midlevel"], spec.midlevel)
+        gn.set_input(mod, ids["Midlevel"], 0.5 if multi else spec.midlevel)
         gn.set_input(mod, ids["Min_Fade_Floor"], st.min_fade_floor)
         gn.set_input(mod, ids["Displacement_Enabled"], True)
 
@@ -362,10 +413,17 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
 
     # ── shader assets ──
     if st.generate_normal_maps:
-        base_img = img.name if spec.mode == "manual" else name + "_AdaptCDT"
-        shader.make_image(bpy, base_img + "_FullN", shader.full_normal_map(gray, st.normal_strength))
-        if residual is not None:
-            shader.make_image(bpy, base_img + "_ResidualN", residual)
+        if multi:
+            for slot,g in grays.items():
+                base_img = f"{name}_AdaptCDT_mat{slot}"
+                shader.make_image(bpy,base_img+"_FullN",shader.full_normal_map(g,st.normal_strength))
+                if residual is not None and slot in residual:
+                    shader.make_image(bpy,base_img+"_ResidualN",residual[slot])
+        else:
+            base_img = img.name if spec.mode == "manual" else name+"_AdaptCDT"
+            shader.make_image(bpy,base_img+"_FullN",shader.full_normal_map(gray,st.normal_strength))
+            if residual is not None:
+                shader.make_image(bpy,base_img+"_ResidualN",residual)
         shader.ensure_blend_group(bpy)
 
     return {"name": name, "tiers_present": present,
