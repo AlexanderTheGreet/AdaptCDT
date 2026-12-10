@@ -11,7 +11,7 @@ native GN structure are not refactored in this milestone.
 - Python: adaptcdt_core.process_mesh(..., params=adaptcdt_core.Params(use_qem=True)).
   Optional qem_grid=24 overrides the auto grid (0 = image dimension, 16..256).
 - Blender: Sidebar > AdaptCDT > Engine > Remesh Engine > Periodic UV QEM
-  (experimental), assign the existing manual displacement map and press
+  (experimental), use a supported shader displacement chain or assign the optional manual override image, then press
   Generate Adaptive LODs. For scripting set
   bpy.context.scene.adaptcdt.remesh_engine = "QEM".
   The old Greedy CDT route remains explicitly selectable.
@@ -71,4 +71,4 @@ with --python-exit-code 1.
   min_edge_len_m is only a soft QEM preference.
 - GN continues to sample the existing raw image; QEM uses the macro image
   for topology, as in the prior engine. Multi-image GN, exact macro/micro
-  synchronization, simpler UI and auto material detection remain out of scope.
+  synchronization, simpler UI remain out of scope. See SHADER_DISPLACEMENT_MILESTONE.md for the subsequent automatic affine shader-discovery milestone.
