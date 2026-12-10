@@ -4,6 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 MASK_ATTR = "disp_mask"
+MATERIAL_ROUTE_ATTR = "_adaptcdt_material_route"
 
 
 def source_name(mesh_name: str) -> str:
@@ -68,6 +69,62 @@ def read_arrays(mesh, uv_name: str = ""):
     )
 
 
+def read_material_arrays(mesh,specs):
+    """Use each polygon's shader UV for QEM, retain every named UV layer.
+
+    The native engine validates whether the auxiliary layers can be
+    reconstructed affinely in each merged region, before changing Blender.
+    """
+    names = {i:s.height.uv_name for i,s in specs.items()}
+    arrays = read_arrays(mesh,next(iter(names.values())))
+    layers = {}
+    for layer in mesh.uv_layers:
+        uv = np.empty(len(mesh.loops)*2,np.float32)
+        try:
+            layer.uv.foreach_get("vector",uv)
+        except Exception:
+            layer.data.foreach_get("uv",uv)
+        layers[layer.name] = uv.reshape(-1,2)
+    if MATERIAL_ROUTE_ATTR in mesh.attributes:
+        raise ValueError(f"SOURCE already contains reserved attribute {MATERIAL_ROUTE_ATTR}")
+    if any(p.material_index>65535 for p in mesh.polygons):
+        raise ValueError("material slot outside native uint16 range")
+    loop_mats = np.repeat(arrays["poly_mat_ids"],arrays["poly_totals"].astype(np.int64))
+    selected = np.empty_like(arrays["loop_uvs"])
+    for i,name in names.items():
+        pick = loop_mats==i
+        selected[pick] = layers[name][pick]
+    if set(int(i) for i in np.unique(loop_mats))!=set(names):
+        raise ValueError("displacement material/face mismatch")
+    arrays["loop_uvs"] = selected
+    return arrays,layers
+
+
+def material_route(out,slots):
+    """Explicit point-domain routing. Mixed-material welded points use the
+    final (zero displacement) switch slot; do not average integer indices.
+    """
+    n = len(out["out_positions"])
+    lv = np.asarray(out["out_loop_verts"],dtype=np.int64)
+    mats = np.asarray(out["out_poly_mat_ids"],dtype=np.int64)
+    keys = np.asarray(slots,dtype=np.int64)
+    route = np.searchsorted(keys,mats)
+    if np.any(route>=len(keys)) or np.any(keys[route]!=mats):
+        raise ValueError("unknown material index in native output")
+    low = np.full(n,len(keys),np.int32)
+    high = np.full(n,-1,np.int32)
+    per_loop = np.repeat(route,3)
+    np.minimum.at(low,lv,per_loop)
+    np.maximum.at(high,lv,per_loop)
+    if np.any(high<0):
+        raise ValueError("unreferenced vertex in native material output")
+    mixed = low!=high
+    if np.any(np.asarray(out["out_disp_mask"])[mixed]!=0.0):
+        raise ValueError("mixed material vertex was not locked by native core")
+    low[mixed] = len(keys)
+    return low
+
+
 def source_is_flat_shaded(mesh) -> bool:
     attr = mesh.attributes.get("sharp_face")
     if attr is None or len(mesh.polygons) == 0:
@@ -95,11 +152,21 @@ def write_geometry(mesh, out: dict, uv_name: str, flat: bool = False):
     mesh.polygons.foreach_set("loop_start", np.arange(0, nl, 3, dtype=np.int32))
     mesh.polygons.foreach_set("material_index", mats)
 
-    layer = mesh.uv_layers.new(name=uv_name or "UVMap")
-    try:
-        layer.uv.foreach_set("vector", uvs.ravel())
-    except Exception:  # pragma: no cover
-        layer.data.foreach_set("uv", uvs.ravel())
+    layers = out.get("_named_uv_layers",{uv_name or "UVMap":uvs})
+    for name,values in layers.items():
+        layer = mesh.uv_layers.new(name=name)
+        values = np.ascontiguousarray(values,np.float32)
+        try:
+            layer.uv.foreach_set("vector",values.ravel())
+        except Exception:
+            layer.data.foreach_set("uv",values.ravel())
+    if "_active_uv" in out and out["_active_uv"] in layers:
+        mesh.uv_layers.active_index = list(layers).index(out["_active_uv"])
+    if "_render_uv" in out and out["_render_uv"] in layers:
+        mesh.uv_layers[out["_render_uv"]].active_render = True
+    if "_material_route" in out:
+        route = mesh.attributes.new(MATERIAL_ROUTE_ATTR,"INT","POINT")
+        route.data.foreach_set("value",np.ascontiguousarray(out["_material_route"],np.int32))
 
     attr = mesh.attributes.new(MASK_ATTR, "FLOAT", "POINT")
     attr.data.foreach_set("value", mask)

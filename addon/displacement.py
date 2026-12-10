@@ -276,7 +276,23 @@ def discover_material(mat,mesh,cache=None):
     return Displacement(h,scale,mid,disp.space,"auto")
 
 
-def discover_object(obj,mesh,cache):
+@dataclass(frozen=True)
+class MaterialDisplacements:
+    """Heterogeneous, independently validated shader specs, by material slot."""
+    materials: dict
+    mode = "auto_multi"
+
+    def signature(self):
+        return tuple((i,s.signature()) for i,s in sorted(self.materials.items()))
+
+    def describe(self):
+        return {"mode":self.mode,"materials":{i:s.describe() for i,s in sorted(self.materials.items())}}
+
+    def world_height(self,object_scale):
+        return max(s.world_height(object_scale) for s in self.materials.values())
+
+
+def discover_object(obj,mesh,cache,allow_multi=False):
     settings = obj.adaptcdt
     if any(slot.link != "DATA" for slot in obj.material_slots):
         raise UnsupportedDisplacement("object-linked material slots require separate handling")
@@ -298,17 +314,23 @@ def discover_object(obj,mesh,cache):
         mat = mesh.materials[i] if i < len(mesh.materials) else None
         label = f"slot {i} ({mat.name if mat else 'empty'})"
         try:
-            found.append((label,discover_material(mat,mesh,cache)))
+            found.append((i,discover_material(mat,mesh,cache)))
         except UnsupportedDisplacement as e:
             failures.append(f"{label}: {e}")
     if failures:
         raise UnsupportedDisplacement("; ".join(failures))
     first = found[0][1]
-    if any(s.signature() != first.signature() for _,s in found[1:]):
-        raise UnsupportedDisplacement("different displacement image, UV or transform across used material slots; "
-                                      "per-material displacement is not implemented")
-    if settings.uv_map and settings.uv_map != first.height.uv_name:
+    if settings.uv_map and any(settings.uv_map != s.height.uv_name for _,s in found):
         raise UnsupportedDisplacement("manual UV override differs from shader UV; assign manual displacement image to override")
+    if any(s.signature() != first.signature() for _,s in found[1:]):
+        if not allow_multi:
+            raise UnsupportedDisplacement("different displacement image, UV or transform across used material slots; "
+                                          "per-material displacement requires QEM")
+        if len(found)>64:
+            raise UnsupportedDisplacement("more than 64 used material slots in multi-material displacement")
+        if any(i>65535 for i,_ in found):
+            raise UnsupportedDisplacement("material slot outside native uint16 range")
+        return MaterialDisplacements(dict(found))
     return first
 
 

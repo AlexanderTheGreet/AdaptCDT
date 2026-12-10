@@ -113,6 +113,7 @@ def build_group(bpy, name=GROUP_NAME):
     links.new(sub.outputs[0], mul_s.inputs[0])
     links.new(gin.outputs["Strength"], mul_s.inputs[1])
     mul_f = N("ShaderNodeMath", -100, 100)
+    mul_f.name = "Height_Fade"
     mul_f.operation = "MULTIPLY"
     links.new(mul_s.outputs[0], mul_f.inputs[0])
     links.new(fade.outputs[0], mul_f.inputs[1])
@@ -188,6 +189,72 @@ def configure_group(ng, image, slot_objects, uv_name="UVMap", height_a=1.0, heig
         affine.inputs[2].default_value = float(height_b)
     for i in range(1, MAX_SLOTS):
         ng.nodes[f"LOD_Info_{i}"].inputs["Object"].default_value = slot_objects.get(i)
+
+
+def configure_material_group(ng,specs,slot_objects,route_attr):
+    """Native float Index Switch on an explicit point attribute.
+
+    Each branch samples its own named UV layer and image and evaluates the
+    detected affine height/midlevel/scale. The shared Strength input is
+    inverse object scale for WORLD branches only. Mixed-material vertices
+    and Base geometry produce zero displacement (mask also enforces this).
+    """
+    nodes,links = ng.nodes,ng.links
+    prefix = "AC_Material_"
+    for n in list(nodes):
+        if n.name.startswith(prefix):
+            nodes.remove(n)
+    gin = next(n for n in nodes if n.bl_idname=="NodeGroupInput")
+    fade = nodes["Height_Fade"]
+    def node(kind,name,x,y):
+        n = nodes.new(kind)
+        n.name = prefix+name
+        n.location = (x,y)
+        return n
+    route = node("GeometryNodeInputNamedAttribute","Route",-1400,800)
+    route.data_type = "INT"
+    route.inputs["Name"].default_value = route_attr
+    sw = node("GeometryNodeIndexSwitch","Switch",-300,750)
+    sw.data_type = "FLOAT"
+    slots = sorted(specs)
+    # Final slot is always zero (mixed/ambiguous welded material vertex).
+    while len(sw.index_switch_items)<len(slots)+1:
+        sw.index_switch_items.new()
+    links.new(route.outputs["Attribute"],sw.inputs[0])
+    sw.inputs[len(slots)+1].default_value = 0.0
+    for i,slot in enumerate(slots):
+        s = specs[slot]
+        y = 1100-i*250
+        uv = node("GeometryNodeInputNamedAttribute",f"{slot}_UV",-1500,y)
+        uv.data_type = "FLOAT_VECTOR"
+        uv.inputs["Name"].default_value = s.height.uv_name
+        tex = node("GeometryNodeImageTexture",f"{slot}_Image",-1300,y)
+        tex.interpolation = "Linear"
+        tex.extension = "REPEAT"
+        tex.inputs["Image"].default_value = s.height.image
+        links.new(uv.outputs["Attribute"],tex.inputs["Vector"])
+        sep = node("FunctionNodeSeparateColor",f"{slot}_Channels",-1100,y)
+        links.new(tex.outputs["Color"],sep.inputs[0])
+        transform = node("ShaderNodeMath",f"{slot}_Height",-900,y)
+        transform.operation = "MULTIPLY_ADD"
+        links.new(sep.outputs["Red"],transform.inputs[0])
+        transform.inputs[1].default_value = s.height.a
+        transform.inputs[2].default_value = s.height.b-s.midlevel
+        strength = node("ShaderNodeMath",f"{slot}_Scale",-700,y)
+        strength.operation = "MULTIPLY"
+        links.new(transform.outputs[0],strength.inputs[0])
+        strength.inputs[1].default_value = s.scale
+        result = strength.outputs[0]
+        if s.space=="WORLD":
+            convert = node("ShaderNodeMath",f"{slot}_World",-500,y)
+            convert.operation = "MULTIPLY"
+            links.new(result,convert.inputs[0])
+            links.new(gin.outputs["Strength"],convert.inputs[1])
+            result = convert.outputs[0]
+        links.new(result,sw.inputs[i+1])
+    links.new(sw.outputs[0],fade.inputs[0])
+    for i in range(1,MAX_SLOTS):
+        nodes[f"LOD_Info_{i}"].inputs["Object"].default_value = slot_objects.get(i)
 
 
 def socket_ids(ng):

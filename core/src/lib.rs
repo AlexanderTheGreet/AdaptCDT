@@ -173,7 +173,7 @@ fn process_mesh_materials<'py>(
     }
     let mut layers=Vec::with_capacity(uv_layers.len());
     for uv in &uv_layers {
-        if uv.shape()[1]!=2 || uv.shape()[0]!=loop_verts.len() {
+        if uv.shape()[1]!=2 || uv.shape()[0]!=loop_verts.shape()[0] {
             return Err(PyValueError::new_err("QEM: auxiliary UV layers must be float32[L,2]"));
         }
         layers.push(contiguous2(uv,"auxiliary UV layer")?);
