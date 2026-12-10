@@ -119,23 +119,32 @@ fn make_tri(inp: &MeshInput, loops: [usize; 3], mat: u16) -> Tri {
 
 /// Step 2.1: triangulate every polygon. Triangles keep mat id, 3D and UV of the source corners.
 pub fn triangulate(inp: &MeshInput) -> Vec<Tri> {
+    triangulate_with_loops(inp).0
+}
+
+/// Same triangulation and ordering, with source loop provenance for extra UV
+/// attributes. Do not recover auxiliary UVs by guessing a containing face.
+pub(crate) fn triangulate_with_loops(inp: &MeshInput) -> (Vec<Tri>, Vec<[usize;3]>) {
     let mut out = Vec::with_capacity(inp.poly_starts.len());
+    let mut provenance = Vec::with_capacity(inp.poly_starts.len());
     for pi in 0..inp.poly_starts.len() {
         let s = inp.poly_starts[pi] as usize;
         let t = inp.poly_totals[pi] as usize;
         let mat = inp.poly_mat_ids[pi];
-        if t < 3 {
-            continue;
-        }
+        if t < 3 { continue; }
         if t == 3 {
-            out.push(make_tri(inp, [s, s + 1, s + 2], mat));
+            let ids = [s,s+1,s+2];
+            out.push(make_tri(inp,ids,mat));
+            provenance.push(ids);
             continue;
         }
-        for [a, b, c] in triangulate_ngon(inp, s, t) {
-            out.push(make_tri(inp, [s + a, s + b, s + c], mat));
+        for [a,b,c] in triangulate_ngon(inp,s,t) {
+            let ids = [s+a,s+b,s+c];
+            out.push(make_tri(inp,ids,mat));
+            provenance.push(ids);
         }
     }
-    out
+    (out,provenance)
 }
 
 /// Earcut in the polygon's best-fit plane; fan fallback for degenerate polygons.

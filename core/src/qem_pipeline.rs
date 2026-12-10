@@ -6,10 +6,10 @@ use crate::image_analysis::{analyze, residual_normal_map, Gray};
 use crate::mask::LockGrid;
 use crate::params::Params;
 use crate::pipeline::{MeshOutput, Stats};
-use crate::qem_tile::{build_tile, TileOptions};
+use crate::qem_tile::{build_tile, Tile, TileOptions};
 use crate::seam_sync::{synchronize_regions, SyncOutput};
 use crate::tile_clip::{clip_tile, ClipLimits};
-use crate::topology::{build_edge_map, classify_edges, merge_coplanar_regions, triangulate, EdgeMap, MeshInput};
+use crate::topology::{build_edge_map, classify_edges, merge_coplanar_regions, triangulate_with_loops, EdgeMap, MeshInput, PlanarRegion, Tri};
 use glam::{DVec2,DVec3};
 use std::collections::{BTreeMap,HashMap};
 
@@ -156,13 +156,156 @@ fn assemble(regions: &[RegionContours],sync: &SyncOutput,em: &EdgeMap,
     Ok(out)
 }
 
+/// One already transformed, signed heightfield for a material slot.
+/// Heights must use mesh-local units (positive magnitude).
+#[derive(Clone, Copy)]
+pub struct MaterialHeight<'a> {
+    pub pixels: &'a [f32],
+    pub width: usize,
+    pub height: usize,
+    pub height_m: f32,
+}
+
+impl MaterialHeight<'_> {
+    fn validate(&self) -> Result<(),String> {
+        if self.width==0 || self.height==0
+            || self.width.checked_mul(self.height)!=Some(self.pixels.len())
+            || !self.height_m.is_finite() || self.height_m<=0.0
+            || self.pixels.iter().any(|v|!v.is_finite()) {
+            return Err("finite nonempty displacement map and positive height required".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MaterialTileStats {
+    pub grid: usize,
+    pub tile_triangles: usize,
+    pub regions: usize,
+    pub width: usize,
+    pub height: usize,
+    pub height_m: f32,
+}
+
+pub struct MaterialMeshOutput {
+    pub mesh: MeshOutput,
+    /// Original auxiliary UV layers in caller's input order, one float32
+    /// pair per output loop. The displacement UV is still in mesh.loop_uvs.
+    pub uv_layers: Vec<Vec<f32>>,
+    pub residual_maps: BTreeMap<u16,Vec<u8>>,
+    pub material_stats: BTreeMap<u16,MaterialTileStats>,
+}
+
+#[derive(Clone,Copy)]
+struct AuxUv {
+    src: DVec2,
+    dst: DVec2,
+    du: DVec2,
+    dv: DVec2,
+}
+impl AuxUv {
+    fn map(&self,uv: DVec2) -> DVec2 {
+        let d=uv-self.src;
+        self.dst+self.du*d.x+self.dv*d.y
+    }
+}
+
+/// A region is merged in its chosen displacement UV chart. Preserve each
+/// other original UV layer only if its mapping from this chart is affine
+/// throughout the region. Otherwise a new triangle could cross a genuine
+/// auxiliary UV seam, so reject explicitly rather than fabricate UVs.
+/// This checks all source triangle corners before building any tiles.
+fn auxiliary_projections(regions:&[PlanarRegion],tris:&[Tri],loops:&[[usize;3]],
+    layers:&[&[f32]],n_loops:usize) -> Result<Vec<Vec<AuxUv>>,String>
+{
+    for (li,layer) in layers.iter().enumerate() {
+        if layer.len()!=n_loops*2 || layer.iter().any(|v|!v.is_finite()) {
+            return Err(format!("unsupported auxiliary UV layer {li}: invalid size or coordinates"));
+        }
+    }
+    let mut out=Vec::with_capacity(regions.len());
+    for (ri,region) in regions.iter().enumerate() {
+        let seed=region.triangles[0];
+        let t=&tris[seed];
+        let a=t.uv[1]-t.uv[0];
+        let b=t.uv[2]-t.uv[0];
+        let det=a.perp_dot(b);
+        let mut mappings=Vec::with_capacity(layers.len());
+        for (li,layer) in layers.iter().enumerate() {
+            let at=|i:usize|DVec2::new(layer[i*2] as f64,layer[i*2+1] as f64);
+            let dst=loops[seed].map(at);
+            let x=dst[1]-dst[0];
+            let y=dst[2]-dst[0];
+            let p=AuxUv {src:t.uv[0],dst:dst[0],
+                du:(x*b.y-y*a.y)/det,dv:(y*a.x-x*b.x)/det};
+            if !p.du.is_finite() || !p.dv.is_finite() {
+                return Err(format!("unsupported auxiliary UV layer {li} in region {ri}: invalid affine map"));
+            }
+            for &i in &region.triangles {
+                for k in 0..3 {
+                    let actual=at(loops[i][k]);
+                    let projected=p.map(tris[i].uv[k]);
+                    if !projected.is_finite() || (projected-actual).length()>1e-6 {
+                        return Err(format!("unsupported auxiliary UV layer {li} in region {ri}: non-affine chart or UV seam"));
+                    }
+                }
+            }
+            mappings.push(p);
+        }
+        out.push(mappings);
+    }
+    Ok(out)
+}
+
+fn reconstruct_layers(mesh:&MeshOutput,sync:&SyncOutput,maps:&[Vec<AuxUv>],
+    n_layers:usize) -> Result<Vec<Vec<f32>>,String>
+{
+    let mut result:Vec<Vec<f32>>=(0..n_layers)
+        .map(|_|Vec::with_capacity(mesh.loop_uvs.len())).collect();
+    let mut cursor=0;
+    for (clip,transforms) in sync.outputs.iter().zip(maps) {
+        let count=clip.triangles.len()*3*2;
+        let end=cursor+count;
+        for uv in mesh.loop_uvs[cursor..end].chunks_exact(2) {
+            for (dst,p) in result.iter_mut().zip(transforms) {
+                let v=p.map(DVec2::new(uv[0] as f64,uv[1] as f64));
+                let v=v.to_array().map(|x|x as f32);
+                if v.iter().any(|x|!x.is_finite()) {
+                    return Err("unsupported auxiliary UV layer: output outside float32 range".into());
+                }
+                dst.extend_from_slice(&v);
+            }
+        }
+        cursor=end;
+    }
+    if cursor!=mesh.loop_uvs.len() {
+        return Err("auxiliary UV output/provenance length mismatch".into());
+    }
+    Ok(result)
+}
+
 pub(crate) fn process_qem(inp: &MeshInput, params: &Params) -> Result<MeshOutput,String> {
+    run_qem(inp,params,None,&[]).map(|o|o.mesh)
+}
+
+/// Explicit multi-material QEM route. All material charts are processed
+/// together with ONE canonical 3D edge map and ONE synchronization pass.
+/// An absent material map or an unsupported extra UV layer is an error.
+pub fn process_qem_materials(inp:&MeshInput,params:&Params,
+    maps:&BTreeMap<u16,MaterialHeight<'_>>,uv_layers:&[&[f32]])
+    -> Result<MaterialMeshOutput,String>
+{
+    inp.validate()?;
+    if !params.use_qem { return Err("QEM: material maps require explicit QEM selection".into()); }
+    run_qem(inp,params,Some(maps),uv_layers).map_err(|e|format!("QEM: {e}"))
+}
+
+fn run_qem(inp:&MeshInput,params:&Params,material_maps:Option<&BTreeMap<u16,MaterialHeight<'_>>>,
+    uv_layers:&[&[f32]]) -> Result<MaterialMeshOutput,String>
+{
     if params.weld_include_uv {
         return Err("periodic QEM requires position-only welding (weld_include_uv=false)".into());
-    }
-    if inp.disp_w==0 || inp.disp_h==0 || !inp.disp_height_m.is_finite()
-        || inp.disp_height_m<=0.0 || inp.disp_map.iter().any(|v|!v.is_finite()) {
-        return Err("finite nonempty displacement map and positive height required".into());
     }
     if inp.vert_epsilon.is_empty() || inp.vert_epsilon.iter().any(|e|!e.is_finite() || *e<=0.0) {
         return Err("positive finite epsilon required for every input vertex".into());
@@ -176,11 +319,12 @@ pub(crate) fn process_qem(inp: &MeshInput, params: &Params) -> Result<MeshOutput
     if inp.poly_totals.iter().any(|&n|n<3) {
         return Err("invalid source polygon".into());
     }
-    // A conservative uniform epsilon for this mesh/LOD. The legacy input
-    // array is retained for API compatibility; no per-vertex density field
-    // is passed into QEM. Object-level camera selection is a later milestone.
+    if params.qem_grid!=0 && !(4..=512).contains(&params.qem_grid) {
+        return Err("qem_grid must be 0 or 4..512".into());
+    }
+    // One conservative uniform tolerance per mesh/LOD.
     let epsilon=inp.vert_epsilon.iter().copied().fold(f32::INFINITY,f32::min) as f64;
-    let tris=triangulate(inp);
+    let (tris,loop_ids)=triangulate_with_loops(inp);
     if tris.is_empty() || tris.iter().any(|t|t.degenerate) {
         return Err("QEM milestone requires nondegenerate UV/3D triangles; no passthrough".into());
     }
@@ -191,33 +335,73 @@ pub(crate) fn process_qem(inp: &MeshInput, params: &Params) -> Result<MeshOutput
         build_contours(r,&tris).map_err(|e|format!("region {i}: {e}")))
         .collect::<Result<_,_>>()?;
     lock_discontinuous_seams(&contours,&mut em);
+    let aux=auxiliary_projections(&regions,&tris,&loop_ids,uv_layers,inp.loop_verts.len())?;
 
-    let raw=Gray::new(inp.disp_w,inp.disp_h,inp.disp_map.to_vec());
-    let analysis=analyze(&raw,params.blur_sigma_px);
-    // One tile shared across all compatible material charts of this call:
-    // this milestone has the existing single displacement-image contract.
-    // Use the largest physical UV-axis extent, not raw UV units, for QEM.
-    let scale=contours.iter().map(|r|r.projection.du.length().max(r.projection.dv.length()))
-        .fold(0.0f64,f64::max);
-    let n=if params.qem_grid==0 { inp.disp_w.max(inp.disp_h).clamp(16,256) }
-        else {
-            if !(4..=512).contains(&params.qem_grid) { return Err("qem_grid must be 0 or 4..512".into()); }
-            params.qem_grid as usize
-        };
-    let tile=build_tile(&analysis.macro_disp,TileOptions {
-        grid:n, uv_scale_m:scale, height_m:inp.disp_height_m as f64,
-        epsilon_m:epsilon,target_detail_m:params.min_edge_len_m as f64,triangle_budget:None,
-    })?;
+    // None is the original common-map route. Some(id) identifies a material
+    // slot in the explicit multi-map route. Build once per key and LOD.
+    let key=|id:u16|material_maps.map(|_|id);
+    let mut sources=BTreeMap::<Option<u16>,MaterialHeight<'_>>::new();
+    if let Some(maps)=material_maps {
+        for c in &contours {
+            let m=*maps.get(&c.mat).ok_or_else(||format!("missing displacement map for material {}",c.mat))?;
+            sources.insert(Some(c.mat),m);
+        }
+        if sources.len()!=maps.len() {
+            return Err("displacement maps include unused material slots".into());
+        }
+    } else {
+        sources.insert(None,MaterialHeight {pixels:inp.disp_map,width:inp.disp_w,
+            height:inp.disp_h,height_m:inp.disp_height_m});
+    }
+    let mut scales=BTreeMap::<Option<u16>,f64>::new();
+    let mut counts=BTreeMap::<Option<u16>,usize>::new();
+    for c in &contours {
+        let scale=c.projection.du.length().max(c.projection.dv.length());
+        let e=scales.entry(key(c.mat)).or_insert(0.0);
+        *e=e.max(scale);
+        *counts.entry(key(c.mat)).or_default()+=1;
+    }
+    let mut tiles=BTreeMap::<Option<u16>,Tile>::new();
+    let mut material_stats=BTreeMap::new();
+    let mut residual_maps=BTreeMap::new();
+    let mut single_residual=None;
+    let mut max_grid=0;
+    let mut total_tile_tris=0usize;
+    for (id,m) in sources {
+        m.validate().map_err(|e|format!("material {id:?}: {e}"))?;
+        let raw=Gray::new(m.width,m.height,m.pixels.to_vec());
+        let analysis=analyze(&raw,params.blur_sigma_px);
+        let n=if params.qem_grid==0 {m.width.max(m.height).clamp(16,256)}
+            else {params.qem_grid as usize};
+        let tile=build_tile(&analysis.macro_disp,TileOptions {
+            grid:n,uv_scale_m:scales[&id],height_m:m.height_m as f64,
+            epsilon_m:epsilon,target_detail_m:params.min_edge_len_m as f64,triangle_budget:None,
+        }).map_err(|e|format!("material {id:?}: {e}"))?;
+        max_grid=max_grid.max(n);
+        total_tile_tris=total_tile_tris.checked_add(tile.triangles.len()).ok_or("tile count overflow")?;
+        if total_tile_tris>ClipLimits::default().max_candidate_tris {
+            return Err("QEM material tile budget exceeded".into());
+        }
+        if let Some(slot)=id {
+            material_stats.insert(slot,MaterialTileStats {grid:n,tile_triangles:tile.triangles.len(),
+                regions:counts[&id],width:m.width,height:m.height,height_m:m.height_m});
+        }
+        if params.compute_residual_normal {
+            let residual=residual_normal_map(&analysis.micro_disp,params.normal_strength);
+            if let Some(slot)=id {residual_maps.insert(slot,residual);}
+            else {single_residual=Some(residual);}
+        }
+        tiles.insert(id,tile);
+    }
 
-    // Budget all regions together, in addition to the per-stamp guard.
-    // max_verts_per_face is a legacy per-source-triangle setting, not a
-    // limit on a merged chart. The global vertex limit still applies.
+    // Budget all regions together. A single global seam synchronization
+    // pass sees every incident region, even if its tile came from another map.
     let limit=(params.max_total_verts as usize).saturating_mul(2)
         .min(ClipLimits::default().max_output_tris);
     let mut remaining=limit;
     let mut clips=Vec::with_capacity(contours.len());
     for (i,c) in contours.iter().enumerate() {
-        let out=clip_tile(&tile,c,ClipLimits {max_output_tris:remaining,..ClipLimits::default()})
+        let out=clip_tile(&tiles[&key(c.mat)],c,ClipLimits {max_output_tris:remaining,..ClipLimits::default()})
             .map_err(|e|format!("region {i}: {e}"))?;
         remaining=remaining.checked_sub(out.triangles.len()).ok_or("QEM triangle budget exceeded")?;
         clips.push(out);
@@ -229,8 +413,8 @@ pub(crate) fn process_qem(inp: &MeshInput, params: &Params) -> Result<MeshOutput
         engine:"qem",tris_in:tris.len(),degenerate_tris:0,
         edges_total:em.edges.len(),edges_locked:em.edges.iter().filter(|e|e.lock).count(),
         edge_points:sync.samples.values().map(|s|s.len().saturating_sub(2)).sum(),
-        qem_regions:contours.len(),qem_tiles_built:1,qem_grid:n,
-        qem_tile_triangles:tile.triangles.len(),
+        qem_regions:contours.len(),qem_tiles_built:tiles.len(),qem_grid:max_grid,
+        qem_tile_triangles:total_tile_tris,
         qem_stamps:clips.iter().map(|c|c.stats.tiles_used).sum(),
         qem_boundary_triangles:clips.iter().map(|c|c.stats.boundary_triangles).sum(),
         qem_shared_edges:sync.stats.shared_edges,
@@ -238,9 +422,20 @@ pub(crate) fn process_qem(inp: &MeshInput, params: &Params) -> Result<MeshOutput
         qem_epsilon_m:epsilon,
         ..Stats::default()
     };
-    let mut out=assemble(&contours,&sync,&em,&grid,params,stats)?;
-    if params.compute_residual_normal {
-        out.residual_normal_map=Some(residual_normal_map(&analysis.micro_disp,params.normal_strength));
+    let mut mesh=assemble(&contours,&sync,&em,&grid,params,stats)?;
+    mesh.residual_normal_map=single_residual;
+    let uv_layers=reconstruct_layers(&mesh,&sync,&aux,uv_layers.len())?;
+    // Even an isolated touching vertex (not a shared complete edge) must
+    // not interpolate two different material choices on the point domain.
+    if material_maps.is_some() {
+        let mut owner=vec![None;mesh.disp_mask.len()];
+        for (i,&id) in mesh.loop_verts.iter().enumerate() {
+            let mat=mesh.poly_mat_ids[i/3];
+            let k=id as usize;
+            if let Some(old)=owner[k] {
+                if old!=mat {mesh.disp_mask[k]=0.0;}
+            } else {owner[k]=Some(mat);}
+        }
     }
-    Ok(out)
+    Ok(MaterialMeshOutput {mesh,uv_layers,residual_maps,material_stats})
 }
