@@ -343,6 +343,8 @@ def disabled_materials(source, used):
         key = mat.as_pointer()
         if key not in copies:
             copy = mat.copy()
+            if copy.node_tree is None or copy.node_tree == mat.node_tree:
+                raise RuntimeError("material copy did not isolate its node tree")
             copy.name = mat.name + "_AdaptCDT"
             copy.use_fake_user = False
             copy[COPY_TAG] = True

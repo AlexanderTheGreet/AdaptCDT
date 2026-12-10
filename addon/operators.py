@@ -19,8 +19,10 @@ class ADAPTCDT_OT_generate(Operator):
         except Exception as e:  # report instead of crashing the UI
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"AdaptCDT: processed {sum(len(r['objects']) for r in reps)} object(s)")
-        return {"FINISHED"}
+        count = sum(len(r["objects"]) for r in reps if r.get("status") == "generated")
+        skipped = sum(len(r["objects"]) for r in reps if r.get("status") != "generated")
+        self.report({"INFO"}, f"AdaptCDT: generated {count}, skipped/Base {skipped} object(s)")
+        return {"FINISHED"} if count or any(r.get("status") == "base" for r in reps) else {"CANCELLED"}
 
 
 class ADAPTCDT_OT_restore(Operator):
@@ -30,7 +32,7 @@ class ADAPTCDT_OT_restore(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        generate.restore(bpy, list(context.selected_objects))
+        generate.restore(bpy,list(context.selected_objects),log=lambda m:self.report({"WARNING"},m))
         return {"FINISHED"}
 
 
@@ -49,9 +51,11 @@ class ADAPTCDT_PT_panel(Panel):
             o = obj.adaptcdt
             box = layout.box()
             box.label(text=f"Object: {obj.name}")
+            box.label(text="Auto: shader displacement" if o.disp_image is None else "Manual displacement override")
             box.template_ID(o, "disp_image", open="image.open")
-            box.prop(o, "disp_height_m")
-            box.prop(o, "midlevel")
+            if o.disp_image is not None:
+                box.prop(o, "disp_height_m")
+                box.prop(o, "midlevel")
             box.prop(o, "priority")
             box.prop(o, "max_lod_index")
             if obj.data.uv_layers:

@@ -101,8 +101,10 @@ def build_group(bpy, name=GROUP_NAME):
     tex.name = "Displacement_Texture"
     links.new(uv.outputs["Attribute"], tex.inputs["Vector"])
     sep = N("FunctionNodeSeparateColor", -700, 100)
+    sep.name = "Height_Channels"
     links.new(tex.outputs["Color"], sep.inputs[0])
     sub = N("ShaderNodeMath", -500, 100)
+    sub.name = "Height_Midlevel"
     sub.operation = "SUBTRACT"
     links.new(sep.outputs["Red"], sub.inputs[0])
     links.new(gin.outputs["Midlevel"], sub.inputs[1])
@@ -152,10 +154,38 @@ def ensure_group(bpy, name=GROUP_NAME):
     return bpy.data.node_groups.get(name) or build_group(bpy, name)
 
 
-def configure_group(ng, image, slot_objects, uv_name="UVMap"):
+def configure_group(ng, image, slot_objects, uv_name="UVMap", height_a=1.0, height_b=0.0):
     """Assign the displacement image and helper LOD objects (slot -> object) on the nodes."""
     ng.nodes["Displacement_Texture"].inputs["Image"].default_value = image
     ng.nodes["UV_Attribute"].inputs["Name"].default_value = uv_name
+    # A per-mesh native affine stage, shared by every LOD. Existing .blend
+    # groups remain usable: discover the old Separate Color/Subtract chain
+    # instead of replacing its sockets (which would break keyed inputs).
+    affine = ng.nodes.get("Height_Affine")
+    if affine is None and (height_a != 1.0 or height_b != 0.0):
+        sep = ng.nodes.get("Height_Channels")
+        if sep is None:
+            tex = ng.nodes["Displacement_Texture"]
+            sep = next((l.to_node for l in tex.outputs["Color"].links
+                        if l.to_node.bl_idname == "FunctionNodeSeparateColor"), None)
+        if sep is None:
+            raise RuntimeError("AdaptCDT GN height channel node missing")
+        sub = ng.nodes.get("Height_Midlevel")
+        if sub is None:
+            sub = next((l.to_node for l in sep.outputs["Red"].links
+                        if l.to_node.bl_idname == "ShaderNodeMath" and l.to_node.operation == "SUBTRACT"), None)
+        if sub is None:
+            raise RuntimeError("AdaptCDT GN height subtraction node missing")
+        affine = ng.nodes.new("ShaderNodeMath")
+        affine.name = "Height_Affine"
+        affine.label = "Shader height: a × image + b"
+        affine.operation = "MULTIPLY_ADD"
+        affine.location = (-600, -50)
+        ng.links.new(sep.outputs["Red"], affine.inputs[0])
+        ng.links.new(affine.outputs[0], sub.inputs[0])
+    if affine is not None:
+        affine.inputs[1].default_value = float(height_a)
+        affine.inputs[2].default_value = float(height_b)
     for i in range(1, MAX_SLOTS):
         ng.nodes[f"LOD_Info_{i}"].inputs["Object"].default_value = slot_objects.get(i)
 

@@ -48,8 +48,8 @@ class AdaptCDTSceneSettings(PropertyGroup):
 
 
 class AdaptCDTObjectSettings(PropertyGroup):
-    disp_image: PointerProperty(name="Displacement Map", type=bpy.types.Image,
-                                description="Height map (set colour space to Non-Color)")
+    disp_image: PointerProperty(name="Manual Override Image", type=bpy.types.Image,
+                                description="Optional explicit override for all used material slots; empty = auto from shader")
     disp_height_m: FloatProperty(name="Height (m)", default=0.05, min=1e-5, unit="LENGTH",
                                  description="Physical displacement height (map 0..1 -> this many meters)")
     midlevel: FloatProperty(name="Midlevel", default=0.5, min=0.0, max=1.0)

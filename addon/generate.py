@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import anim, gn, mesh_io, scan, shader, sse
+from . import anim, displacement, gn, mesh_io, scan, shader, sse
 
 LOD_COLLECTION = "AdaptCDT_LODs"
 
@@ -52,51 +52,94 @@ def _helper_object(bpy, scene, name, mesh):
     return obj
 
 
-def restore(bpy, objects):
-    """Put the untouched SOURCE mesh back, remove modifiers and helper LOD data."""
+def _mesh_objects(bpy, data, source=None):
+    """Object users of the working mesh or its source backup."""
+    return [o for o in bpy.data.objects if o.type == "MESH"
+            and (o.data == data or (source is not None and o.adaptcdt.source_mesh == source))]
+
+
+def _group_is_exclusive(bpy, group):
+    rep = group[0]
+    src = rep.adaptcdt.source_mesh
+    if any(o.data != rep.data or o.adaptcdt.source_mesh != src for o in group):
+        return False
+    return set(o.as_pointer() for o in _mesh_objects(bpy,rep.data,src)) == set(o.as_pointer() for o in group)
+
+
+def _material_candidates(meshes):
+    mats = {}
+    for mesh in meshes:
+        for mat in mesh.materials:
+            if mat is not None and mat.get(displacement.COPY_TAG,False):
+                mats[mat.as_pointer()] = mat
+    return list(mats.values())
+
+
+def restore(bpy, objects, log=print):
+    """Restore only complete selected source groups; never affect other users."""
+    selected = {o.as_pointer() for o in objects if o.type == "MESH"}
     done = set()
     for o in objects:
+        if o.type != "MESH":
+            continue
         src = o.adaptcdt.source_mesh
-        if src is None:
+        if src is None or src.as_pointer() in done:
             continue
-        mod = o.modifiers.get(gn.MODIFIER_NAME)
-        if mod:
-            o.modifiers.remove(mod)
-        if src.name in done:
-            continue
-        done.add(src.name)
-        base = mesh_io.base_name(src.name)
+        done.add(src.as_pointer())
         users = [x for x in bpy.data.objects if x.type == "MESH" and x.adaptcdt.source_mesh == src]
+        if (any(u.as_pointer() not in selected for u in users)
+                or not _group_is_exclusive(bpy,users)):
+            log(f"[AdaptCDT] {o.name}: Restore skipped: select all linked mesh users")
+            continue
         current = users[0].data
+        base = mesh_io.base_name(src.name)
+        lod_meshes = [m for m in bpy.data.meshes if m.name.startswith(base + "_LOD")]
+        candidates = _material_candidates([current,*lod_meshes])
         restored = src.copy()
         current.name = current.name + ".adaptcdt_old"
         restored.name = base
         restored.use_fake_user = False
         for u in users:
+            mod = u.modifiers.get(gn.MODIFIER_NAME)
+            if mod:
+                ids = gn.socket_ids(mod.node_group)
+                for key in ("LOD_Slot","Fade_Start","Fade_End"):
+                    anim.clear_animation(u,mod.name,ids[key])
+                u.modifiers.remove(mod)
             u.data = restored
             u.adaptcdt.source_mesh = None
         for n in list(bpy.data.objects.keys()):
             if n.startswith(base + "_LOD"):
-                bpy.data.objects.remove(bpy.data.objects[n], do_unlink=True)
-        for m in list(bpy.data.meshes):
-            if m.name.startswith(base + "_LOD") and m.users == 0:
+                bpy.data.objects.remove(bpy.data.objects[n],do_unlink=True)
+        for m in lod_meshes:
+            if m.users == 0:
                 bpy.data.meshes.remove(m)
         if current.users == 0:
             bpy.data.meshes.remove(current)
         bpy.data.meshes.remove(src)
+        displacement.cleanup_copies(bpy,candidates)
+
+
+def _skip(o, reason, requested, log):
+    log(f"[AdaptCDT] {o.name}: SKIP: {reason}")
+    return {"name": o.name,"objects":[o.name],"engine_requested":requested,
+            "engine_stats":{},"tiers_present":[],"tris":{},"status":"skipped",
+            "skip_reason":str(reason),"displacement":None,
+            "camera_analysis":{},"epsilon_local_by_tier":{}}
 
 
 def generate(context, objects, log=print):
     import bpy
     scene = context.scene
     st = scene.adaptcdt
+    requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
     ac = core()
-    if st.remesh_engine == "QEM" and not hasattr(ac.Params(), "use_qem"):
+    if requested == "qem" and not hasattr(ac.Params(), "use_qem"):
         raise RuntimeError("QEM selected, but the installed adaptcdt_core wheel predates QEM; rebuild/install it.")
 
-    objs = [o for o in objects if o.type == "MESH" and o.adaptcdt.disp_image is not None]
+    objs = [o for o in objects if o.type == "MESH"]
     if not objs:
-        raise RuntimeError("No mesh objects with a displacement map assigned.")
+        raise RuntimeError("No mesh objects selected.")
 
     groups: dict[int, list] = {}
     for o in objs:
@@ -108,25 +151,57 @@ def generate(context, objects, log=print):
     thr, eps_px = sse.tier_table(st.max_tiers)
     base_tier = len(thr)
     reports = []
-
+    cache = {}
     for gobjs in groups.values():
-        reports.append(_process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_tier, log))
+        # Never change an unselected linked mesh user. All selected linked
+        # instances must agree on image/UV/transform before any write.
+        if not _group_is_exclusive(bpy,gobjs):
+            reports.extend(_skip(o,"shared mesh has unselected or incompatible users; select all or make single-user",requested,log)
+                           for o in gobjs)
+            continue
+        source = gobjs[0].adaptcdt.source_mesh or gobjs[0].data
+        try:
+            specs = [displacement.discover_object(o,source,cache) for o in gobjs]
+            spec = specs[0]
+            if any(s.signature()!=spec.signature() for s in specs[1:]):
+                raise displacement.UnsupportedDisplacement("linked mesh users have different displacement settings")
+            if spec.mode == "auto":
+                for o in gobjs:
+                    scales = [displacement.uniform_object_scale(sn["mats"][o.name]) for sn in snaps]
+                    if max(scales)-min(scales) > 1e-5*max(scales):
+                        raise displacement.UnsupportedDisplacement("animated object scale is unsupported for automatic displacement")
+            log(f"[AdaptCDT] {gobjs[0].name}: displacement {spec.describe()}"
+                + ("; explicit manual override applies to all used slots" if spec.mode == "manual" else ""))
+        except displacement.UnsupportedDisplacement as e:
+            reports.extend(_skip(o,str(e),requested,log) for o in gobjs)
+            continue
+        reports.append(_process_group(bpy,scene,st,ac,gobjs,frames,snaps,thr,eps_px,base_tier,log,spec))
     return reports
 
 
-def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_tier, log):
+def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_tier, log, spec):
     rep = gobjs[0]
     data_mesh = rep.data
-    source = mesh_io.ensure_source(bpy, gobjs)
-    name = mesh_io.base_name(source.name)
-    uv_name = rep.adaptcdt.uv_map or (source.uv_layers.active.name if source.uv_layers.active else "")
+    # Read the original data first; do not make a SOURCE or change materials
+    # until all requested native LODs have completed successfully.
+    source = rep.adaptcdt.source_mesh or data_mesh
+    name = mesh_io.base_name(source.name) if rep.adaptcdt.source_mesh else source.name
+    uv_name = spec.height.uv_name
     arrays = mesh_io.read_arrays(source, uv_name)
     flat = mesh_io.source_is_flat_shaded(source)
     n_verts = len(arrays["positions"])
     source_bounds = sse.local_aabb(arrays["positions"])
-    gray = image_to_array(rep.adaptcdt.disp_image)
-    if rep.adaptcdt.disp_image.colorspace_settings.name != "Non-Color":
-        log(f"[AdaptCDT] warning: '{rep.adaptcdt.disp_image.name}' is not Non-Color; heights may be distorted")
+    img = spec.height.image
+    raw = image_to_array(img)
+    # The same affine function is evaluated by the native GN Math node.
+    # A negative shader scale is encoded by negating the engine heightfield
+    # (the native QEM engine requires a positive displacement scale).
+    sign = -1.0 if spec.scale < 0 else 1.0
+    gray = np.ascontiguousarray((raw * spec.height.a + spec.height.b) * sign,dtype=np.float32)
+    if not gray.size or not np.isfinite(gray).all():
+        raise RuntimeError(f"{name}: invalid displacement pixels")
+    if img.colorspace_settings.name != "Non-Color":
+        log(f"[AdaptCDT] warning: '{img.name}' is not Non-Color; heights may be distorted")
 
     # ── Step 0: per instance, per frame ──
     inst = []
@@ -145,14 +220,17 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             # including anisotropic and animated instance scales.
             stretch = float(np.linalg.norm(matrix[:3, :3], ord=2))
             local_ppms.append(sample["ppm"] * stretch)
-        dpx = [sample["ppm"] * s.disp_height_m for sample in samples]
+        obj_scale = _scale_of(snaps[0]["mats"][o.name])
+        height_m = spec.world_height(obj_scale)
+        dpx = [sample["ppm"] * height_m for sample in samples]
         tiers = sse.tiers_with_hysteresis(dpx, thr, st.hysteresis, s.max_lod_index,
                                           force_lod0=[s["near_clip"] for s in samples])
         for sample, tier in zip(samples, tiers):
             sample["tier"] = tier
         inst.append({"obj": o, "samples": samples, "local_ppms": local_ppms,
                      "dpx": dpx, "tiers": tiers,
-                     "scale": _scale_of(snaps[0]["mats"][o.name])})
+                     "scale": obj_scale, "height_m": height_m,
+                     "local_strength": spec.local_strength(obj_scale)})
         log(f"[AdaptCDT] {o.name}: object AABB visible_frames="
             f"{sum(s['visible'] for s in samples)}/{len(samples)}, "
             f"PPM_max={max(s['ppm'] for s in samples):.3f}, tiers={sorted(set(tiers))}")
@@ -160,7 +238,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     present = sorted({t for i in inst for t in i["tiers"]})
     gen_tiers = [t for t in present if t < base_tier]
     s_rep = inst[0]["scale"]
-    H_rep = rep.adaptcdt.disp_height_m
+    engine_height = max(abs(i["local_strength"]) for i in inst)
 
     log(f"[AdaptCDT] {name}: tiers per instance {[i['tiers'] for i in inst]}, D_px max {max(max(i['dpx']) for i in inst):.2f}, "
         f"map range [{gray.min():.2f}, {gray.max():.2f}] {gray.shape}, scale {s_rep:.3f}")
@@ -169,7 +247,15 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
     residual = None
     requested = "qem" if st.remesh_engine == "QEM" else "greedy_cdt"
     if not gen_tiers:
-        log(f"[AdaptCDT] {name}: requested {requested}; Base LOD only, no engine executed")
+        reason = "Base LOD only; no engine executed"
+        log(f"[AdaptCDT] {name}: {reason}; original shader retained")
+        if rep.adaptcdt.source_mesh is not None:
+            restore(bpy,gobjs,log)
+        return {"name":name,"tiers_present":present,"tris":{},
+                "objects":[i["obj"].name for i in inst],"engine_requested":requested,
+                "engine_stats":{},"camera_analysis":{i["obj"].name:i["samples"] for i in inst},
+                "epsilon_local_by_tier":{},"skip_reason":reason,
+                "status":"base","displacement":spec.describe()}
     tolerances = {}
     for t in gen_tiers:
         pooled = max((ppm for i in inst for ppm, tt in zip(i["local_ppms"], i["tiers"])
@@ -186,8 +272,8 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         if requested == "qem":
             params.use_qem = True
         try:
-            out = ac.process_mesh(**arrays, vert_epsilon=eps, disp_map=gray, disp_height_m=H_rep / s_rep,
-                                  midlevel=rep.adaptcdt.midlevel, params=params)
+            out = ac.process_mesh(**arrays, vert_epsilon=eps, disp_map=gray, disp_height_m=engine_height,
+                                  midlevel=spec.midlevel * sign, params=params)
         except Exception as exc:
             raise RuntimeError(f"{name} LOD{t} ({requested}): {exc}") from exc
         stats = out["stats"]
@@ -208,46 +294,48 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             f"{out['stats']['verts_out']} verts" + (" (budget fallback)" if out['stats']['fallback_unrefined'] else ""))
 
     # ── Step 2a: in-place replacement + helper LOD objects ──
-    slot_tiers = []            # slot -> tier
-    slot_objects = {}          # slot -> helper object (slot 0 = the object's own mesh)
-    if gen_tiers:
-        primary = gen_tiers[0]
-        mesh_io.write_geometry(data_mesh, meshes[primary], uv_name, flat)
-        data_mesh.name = name if data_mesh.name != name else data_mesh.name
-        slot_tiers.append(primary)
-        others = gen_tiers[1:] + ([base_tier] if base_tier in present else [])
-    else:
-        slot_tiers.append(base_tier)
-        others = []
-        if mesh_io.MASK_ATTR in data_mesh.attributes:   # a previous run replaced it: put the original back
-            fresh = source.copy()
-            old = data_mesh
-            old.name += ".adaptcdt_old"
-            fresh.name = name
-            fresh.use_fake_user = False
-            for o in gobjs:
-                o.data = fresh
-            if old.users == 0:
-                bpy.data.meshes.remove(old)
-            data_mesh = fresh
+    source = mesh_io.ensure_source(bpy,gobjs)
+    used = set(int(m) for m in arrays["poly_mat_ids"])
+    old_lods = [m for m in bpy.data.meshes if m.name.startswith(name+"_LOD")]
+    old_materials = _material_candidates([data_mesh,*old_lods])
+    materials = displacement.disabled_materials(source,used)
+    primary = gen_tiers[0]
+    mesh_io.write_geometry(data_mesh,meshes[primary],uv_name,flat)
+    displacement.assign_materials(data_mesh,materials)
+    data_mesh.name = name
+    slot_tiers = [primary]
+    slot_objects = {}
+    others = gen_tiers[1:] + ([base_tier] if base_tier in present else [])
     for t in others:
         if t == base_tier:
-            m = source
+            # Base helper must not reference the original material links:
+            # GN switches to it while shader displacement is disabled.
+            # Never modify the fake-user SOURCE backup.
+            m = source.copy()
+            m.name = f"{name}_LOD{t}"
+            m.use_fake_user = False
         else:
-            m = mesh_io.new_lod_mesh(bpy, f"{name}_LOD{t}", source, meshes[t], uv_name, flat)
+            m = mesh_io.new_lod_mesh(bpy,f"{name}_LOD{t}",source,meshes[t],uv_name,flat)
+        displacement.assign_materials(m,materials)
         slot_tiers.append(t)
-        slot_objects[len(slot_tiers) - 1] = _helper_object(bpy, scene, f"{name}_LOD{t}", m)
+        slot_objects[len(slot_tiers)-1] = _helper_object(bpy,scene,f"{name}_LOD{t}",m)
+    # Remove unused old helper meshes only after Object Info users have
+    # switched. Existing generated materials with other users remain intact.
+    for m in old_lods:
+        if m.users == 0:
+            bpy.data.meshes.remove(m)
+    displacement.cleanup_copies(bpy,old_materials)
 
     # ── Step 2b: modifier, fade, LOD keyframes ──
     tier_slot = {t: i for i, t in enumerate(slot_tiers)}
     ng = gn.ensure_group(bpy, f"{gn.GROUP_NAME}_{name}")
     ids = gn.socket_ids(ng)
-    gn.configure_group(ng, rep.adaptcdt.disp_image, slot_objects, uv_name)
+    gn.configure_group(ng,img,slot_objects,uv_name,spec.height.a,spec.height.b)
     for i in inst:
         o, s = i["obj"], i["obj"].adaptcdt
         mod = gn.ensure_modifier(o, ng)
-        gn.set_input(mod, ids["Strength"], s.disp_height_m / i["scale"])
-        gn.set_input(mod, ids["Midlevel"], s.midlevel)
+        gn.set_input(mod, ids["Strength"], i["local_strength"])
+        gn.set_input(mod, ids["Midlevel"], spec.midlevel)
         gn.set_input(mod, ids["Min_Fade_Floor"], st.min_fade_floor)
         gn.set_input(mod, ids["Displacement_Enabled"], True)
 
@@ -259,7 +347,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
         else:
             anim.key_series(o, mod.name, ids["LOD_Slot"], [(f, int(v)) for f, v in keys], "CONSTANT")
 
-        fades = [scan.fade_distances(sn["active"], s.disp_height_m, s.priority, st.fade_start_px, st.fade_end_px)
+        fades = [scan.fade_distances(sn["active"], i["height_m"], s.priority, st.fade_start_px, st.fade_end_px)
                  for sn in snaps]
         starts = [f[0] for f in fades]
         ends = [f[1] for f in fades]
@@ -274,7 +362,7 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
 
     # ── shader assets ──
     if st.generate_normal_maps:
-        base_img = rep.adaptcdt.disp_image.name
+        base_img = img.name if spec.mode == "manual" else name + "_AdaptCDT"
         shader.make_image(bpy, base_img + "_FullN", shader.full_normal_map(gray, st.normal_strength))
         if residual is not None:
             shader.make_image(bpy, base_img + "_ResidualN", residual)
@@ -287,7 +375,8 @@ def _process_group(bpy, scene, st, ac, gobjs, frames, snaps, thr, eps_px, base_t
             "engine_stats": {t: dict(m["stats"]) for t, m in meshes.items()},
             "camera_analysis": {i["obj"].name: i["samples"] for i in inst},
             "epsilon_local_by_tier": tolerances,
-            "skip_reason": None if meshes else "Base LOD only; no engine executed"}
+            "skip_reason": None, "status": "generated",
+            "displacement": spec.describe()}
 
 
 
